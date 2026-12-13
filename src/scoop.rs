@@ -374,12 +374,6 @@ pub async fn install_from_bucket(package: &str, bucket_base: Option<&str>) -> Re
         package, resolved.version, kind, resolved.download_url
     );
 
-    let version_dir = resolved_staging_dir(package, &resolved.version)?;
-    if version_dir.exists() {
-        std::fs::remove_dir_all(&version_dir)?;
-    }
-    std::fs::create_dir_all(version_dir.parent().unwrap())?;
-
     let tmp = TempDir::new()?;
     let ext = match kind {
         "zip" => "zip",
@@ -389,9 +383,24 @@ pub async fn install_from_bucket(package: &str, bucket_base: Option<&str>) -> Re
     };
     let download_path = tmp.path().join(format!("download.{ext}"));
 
-    download_and_verify(package, &resolved, &download_path).await?;
-    extract_and_stage(kind, &download_path, &version_dir, tmp.path(), &resolved)?;
-    let bin_dir = link_bins_and_save_manifest(package, &resolved, &version_dir)?;
+    download(package, &resolved, &download_path).await?;
+    install_downloaded(package, &resolved, &download_path, tmp.path())
+}
+
+pub(crate) fn install_downloaded(
+    package: &str,
+    resolved: &ResolvedScoopPackage,
+    download_path: &Path,
+    tmp: &Path,
+) -> Result<()> {
+    let kind = download_kind_from_url(&resolved.download_url)?;
+    let version_dir = resolved_staging_dir(package, &resolved.version)?;
+    crate::digest::verify_sha256_file(download_path, &resolved.sha256)?;
+    if version_dir.exists() {
+        std::fs::remove_dir_all(&version_dir)?;
+    }
+    extract_and_stage(kind, download_path, &version_dir, tmp, resolved)?;
+    let bin_dir = link_bins_and_save_manifest(package, resolved, &version_dir)?;
 
     println!(
         "Installed {} {} (Scoop manifest) — add to PATH if needed:\n  {}",
@@ -403,7 +412,7 @@ pub async fn install_from_bucket(package: &str, bucket_base: Option<&str>) -> Re
     Ok(())
 }
 
-async fn download_and_verify(
+async fn download(
     package: &str,
     resolved: &ResolvedScoopPackage,
     download_path: &Path,
@@ -430,8 +439,6 @@ async fn download_and_verify(
     )
     .await?;
     pb.finish_and_clear();
-
-    crate::digest::verify_sha256_file(download_path, &resolved.sha256)?;
     Ok(())
 }
 

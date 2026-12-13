@@ -480,10 +480,6 @@ pub async fn install_winget_package(package_id: &str) -> Result<()> {
         serde_yaml::from_str(&yaml_text).map_err(|e| WaxError::ParseError(e.to_string()))?;
 
     let inst = pick_installer(&doc)?;
-    let inst_type = installer_type_for(&doc, inst);
-    let nested = doc.nested_installer_type.as_deref().unwrap_or("");
-    let sha_expected = inst.installer_sha256.trim().to_ascii_lowercase();
-
     let tmp = TempDir::new()?;
     let archive_name = Path::new(&inst.installer_url)
         .file_name()
@@ -508,19 +504,36 @@ pub async fn install_winget_package(package_id: &str) -> Result<()> {
         .await?;
     pb.finish_and_clear();
 
-    crate::digest::verify_sha256_file(&archive_path, &sha_expected)?;
+    install_downloaded(&package_id, &latest, &doc, inst, &archive_path, &tmp).await
+}
 
+async fn install_downloaded(
+    package_id: &str,
+    latest: &str,
+    doc: &WingetInstallerDoc,
+    inst: &WingetInstallerEntry,
+    archive_path: &Path,
+    tmp: &TempDir,
+) -> Result<()> {
+    let sha_expected = inst.installer_sha256.trim().to_ascii_lowercase();
+    crate::digest::verify_sha256_file(archive_path, &sha_expected)?;
+
+    let inst_type = installer_type_for(doc, inst);
+    let nested = doc.nested_installer_type.as_deref().unwrap_or("");
     if inst_type.eq_ignore_ascii_case("portable") {
-        return install_portable_winget_exe(&package_id, &latest, &doc, inst, &archive_path).await;
+        return install_portable_winget_exe(package_id, latest, doc, inst, archive_path).await;
     }
 
     if inst_type.eq_ignore_ascii_case("zip") && nested.eq_ignore_ascii_case("portable") {
-        return install_portable_winget_zip(&package_id, &latest, &doc, inst, &archive_path, &tmp)
-            .await;
+        return install_portable_winget_zip(package_id, latest, doc, inst, archive_path, tmp).await;
     }
 
-    install_native_winget_package(&package_id, &latest, &doc, inst, &archive_path).await
+    install_native_winget_package(package_id, latest, doc, inst, archive_path).await
 }
+
+#[cfg(test)]
+#[path = "windows_lifecycle.rs"]
+mod windows_lifecycle;
 
 fn portable_bin_dest_names(commands: Option<&[String]>, fallback_exe: &str) -> Vec<String> {
     let Some(cmds) = commands.filter(|c| !c.is_empty()) else {
