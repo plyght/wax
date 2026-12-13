@@ -577,19 +577,24 @@ async fn stage_binary_release_download(
         let archive_path = temp_dir.join(binary_release_download_filename(dl_url, formula_name));
         tokio::fs::write(&archive_path, bytes).await?;
 
-        let unzip_output = tokio::process::Command::new("unzip")
-            .arg("-q")
-            .arg("-o")
-            .arg(&archive_path)
-            .arg("-d")
-            .arg(&extract_dir)
-            .output()
-            .await?;
-        if !unzip_output.status.success() {
-            return Err(WaxError::BuildError(format!(
-                "Failed to extract zip: {}",
-                String::from_utf8_lossy(&unzip_output.stderr)
-            )));
+        #[cfg(target_os = "windows")]
+        crate::scoop::extract_zip_file(&archive_path, &extract_dir)?;
+        #[cfg(not(target_os = "windows"))]
+        {
+            let unzip_output = tokio::process::Command::new("unzip")
+                .arg("-q")
+                .arg("-o")
+                .arg(&archive_path)
+                .arg("-d")
+                .arg(&extract_dir)
+                .output()
+                .await?;
+            if !unzip_output.status.success() {
+                return Err(WaxError::BuildError(format!(
+                    "Failed to extract zip: {}",
+                    String::from_utf8_lossy(&unzip_output.stderr)
+                )));
+            }
         }
     } else if binary_release_url_is_archive(dl_url) {
         let archive_path = temp_dir.join(binary_release_download_filename(dl_url, formula_name));
