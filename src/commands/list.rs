@@ -54,7 +54,7 @@ async fn collect_installed_rows(
 ) -> Result<Vec<InstalledRow>> {
     #[cfg(target_os = "windows")]
     {
-        let _ = scope;
+        let _ = (cache, scope);
         let mut rows = Vec::new();
         for manifest in windows_state::list_manifests()? {
             let qualified = format!("{}/{}", manifest.ecosystem.label(), manifest.id);
