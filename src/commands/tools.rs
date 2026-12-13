@@ -62,7 +62,7 @@ pub async fn run(action: Action) -> Result<()> {
 
 /// Recognize only explicit ecosystem-qualified migrated package identifiers.
 pub fn qualified(name: &str) -> bool {
-    ["cargo/", "npm/", "bun/"]
+    ["cargo/", "npm/", "bun/", "pnpm/", "yarn/"]
         .iter()
         .any(|p| name.starts_with(p))
 }
@@ -160,6 +160,8 @@ mod unix {
         state: State,
         originals: Vec<Saved>,
         generations: Vec<Generation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pnpm_store: Option<(PathBuf, Tree)>,
     }
 
     fn conflict(message: impl Into<String>) -> WaxError {
@@ -399,9 +401,9 @@ mod unix {
                 ));
             }
         }
-        for (name, original) in &package.bins {
+        for name in package.bins.keys() {
             let installed = path.join("bin").join(name);
-            if sha256_file(&installed)? != sha256_file(original)? {
+            if sha256_file(&installed)? != sha256_file(&tool_sources::executable(package, name)?)? {
                 return Err(conflict(
                     "Imported executable differs from the installed source artifact",
                 ));
@@ -507,6 +509,19 @@ mod unix {
 
     fn prepare_removal(record: &mut Record, sandbox: &Path) -> Result<()> {
         let source = &record.source;
+        // pnpm 11 keeps each standalone global in its own group. Retire only the
+        // verified group, its pointer and launchers. The shared store stays put.
+        if source.manager == Manager::Pnpm {
+            let store = source.payloads[0]
+                .join("node_modules")
+                .join(&source.name)
+                .canonicalize()?;
+            record.pnpm_store = Some((store.clone(), tree(&store)?));
+            for item in &mut record.originals {
+                item.after = Some(Tree::new());
+            }
+            return Ok(());
+        }
         let rebase = |path: &Path| -> Result<PathBuf> {
             Ok(sandbox.join(
                 path.strip_prefix(&source.root)
@@ -519,6 +534,8 @@ mod unix {
             Manager::Cargo => None,
             Manager::Npm => Some(source.root.join("lib/node_modules")),
             Manager::Bun => Some(source.root.join("install/global/node_modules")),
+            Manager::Yarn => Some(source.root.join("global/node_modules")),
+            Manager::Pnpm => unreachable!(),
         };
         if let Some(modules) = &modules {
             let destination = rebase(modules)?;
@@ -678,6 +695,7 @@ mod unix {
             state: State::Prepared,
             originals: Vec::new(),
             generations: Vec::new(),
+            pnpm_store: None,
         };
         // Preflight conflicts without making even the bin or registry directories for dry-run.
         let directory = bin()?;
@@ -936,6 +954,13 @@ mod unix {
         }
         check_links(&record, true)?;
         check_generations(&record)?;
+        if let Some((store, expected)) = &record.pnpm_store {
+            if store.canonicalize().as_ref().ok() != Some(store) || tree(store)? != *expected {
+                return Err(conflict(
+                    "Original pnpm store package changed; refusing restore",
+                ));
+            }
+        }
         let own_root = root(id)?;
         for (i, item) in record.originals.iter().enumerate() {
             if !item.before.is_empty()

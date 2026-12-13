@@ -58,6 +58,9 @@ jobs:
           cp "$node_root/bin/node" "$private/bin/node"
           cp -R "$node_root/lib/node_modules/npm" "$private/lib/node_modules/"
           ln -s ../lib/node_modules/npm/bin/npm-cli.js "$private/bin/npm"
+          npm install --prefix "$private/managers" --ignore-scripts --no-audit --no-fund pnpm@11.17.0 yarn@1.22.22
+          ln -s ../managers/node_modules/pnpm/bin/pnpm.mjs "$private/bin/pnpm"
+          ln -s ../managers/node_modules/yarn/bin/yarn.js "$private/bin/yarn"
           # Normalize only this disposable copy, never the shared hosted tool cache.
           chmod -R go-w "$private"
           echo "$private/bin" >> "$GITHUB_PATH"
@@ -68,6 +71,6 @@ jobs:
         with:
           bun-version: '1.4.0'
 
-      - name: Verify genuine npm and Bun tool lifecycles
+      - name: Verify npm, Bun, pnpm and Yarn tool lifecycles
         if: runner.os != 'Windows'
-        run: cargo test --locked --test tool_migration -- --ignored --nocapture
+        run: cargo test --locked --test tool_migration --test node_dependencies --test pnpm_migration -- --ignored --nocapture

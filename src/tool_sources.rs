@@ -17,6 +17,8 @@ pub enum Manager {
     Cargo,
     Npm,
     Bun,
+    Pnpm,
+    Yarn,
 }
 
 impl Manager {
@@ -25,6 +27,8 @@ impl Manager {
             Self::Cargo => "cargo",
             Self::Npm => "npm",
             Self::Bun => "bun",
+            Self::Pnpm => "pnpm",
+            Self::Yarn => "yarn",
         }
     }
 }
@@ -341,7 +345,9 @@ pub fn discover(manager: Manager, root: &Path, entry: &Path) -> Result<Package> 
     supported(manager)?;
     match manager {
         Manager::Cargo => discover_cargo(root, entry, cargo_backend()?),
-        Manager::Npm | Manager::Bun => node::discover(manager, root, entry),
+        Manager::Npm | Manager::Bun | Manager::Pnpm | Manager::Yarn => {
+            node::discover(manager, root, entry)
+        }
     }
 }
 
@@ -423,6 +429,13 @@ fn revalidate(package: &Package) -> Result<()> {
         return Err(invalid("Cargo installation changed since discovery"));
     }
     validate_backend(&package.backend)
+}
+
+pub fn executable(package: &Package, name: &str) -> Result<PathBuf> {
+    if package.manager == Manager::Pnpm && !package.payloads.is_empty() {
+        return node::pnpm::executable(package, name);
+    }
+    Ok(package.bins[name].clone())
 }
 
 pub fn import(package: &Package, destination: &Path) -> Result<()> {

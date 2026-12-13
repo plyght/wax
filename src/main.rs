@@ -190,7 +190,7 @@ enum Commands {
         action: commands::provenance::Action,
     },
 
-    #[command(about = "Migrate and manage supported Cargo, npm and Bun global tool packages")]
+    #[command(about = "Migrate and manage Cargo, npm, Bun, pnpm and Yarn Classic tools")]
     Tools {
         #[command(subcommand)]
         action: commands::tools::Action,

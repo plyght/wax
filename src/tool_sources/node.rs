@@ -1,4 +1,6 @@
-//! Conservative adapters for dependency-free npm and Bun global packages.
+//! Receipt-backed adapters for global Node packages.
+mod dependencies;
+pub(super) mod pnpm;
 use super::{Manager, Package};
 use crate::commands::provenance::validate_entrypoint;
 use crate::error::{Result, WaxError};
@@ -226,6 +228,7 @@ fn modules(manager: Manager, root: &Path) -> Result<PathBuf> {
     match manager {
         Manager::Npm => Ok(root.join("lib/node_modules")),
         Manager::Bun => Ok(root.join("install/global/node_modules")),
+        Manager::Yarn => Ok(root.join("global/node_modules")),
         _ => Err(invalid("Not a Node package manager")),
     }
 }
@@ -244,19 +247,8 @@ fn bun_overrides(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn manifest(value: &Value) -> Result<(String, String, BTreeMap<String, PathBuf>)> {
-    let package = value
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("Missing Node package name"))?;
-    let release = value
-        .get("version")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("Missing Node package version"))?;
-    name(package)?;
-    version(release)?;
+fn validate_package_fields(value: &Value) -> Result<()> {
     for field in [
-        "dependencies",
         "optionalDependencies",
         "peerDependencies",
         "bundledDependencies",
@@ -298,6 +290,21 @@ fn manifest(value: &Value) -> Result<(String, String, BTreeMap<String, PathBuf>)
     {
         return Err(invalid("Native Node packages are not supported"));
     }
+    Ok(())
+}
+
+fn manifest(value: &Value) -> Result<(String, String, BTreeMap<String, PathBuf>)> {
+    let package = value
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("Missing Node package name"))?;
+    let release = value
+        .get("version")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("Missing Node package version"))?;
+    name(package)?;
+    version(release)?;
+    validate_package_fields(value)?;
     let bin = value
         .get("bin")
         .ok_or_else(|| invalid("Node package has no bin mapping"))?;
@@ -346,7 +353,6 @@ fn tree(root: &Path, current: &Path) -> Result<()> {
         let meta = fs::symlink_metadata(&path)?;
         if path.extension().is_some_and(|e| e == "node")
             || path.file_name().is_some_and(|n| n == "binding.gyp")
-            || path.file_name().is_some_and(|n| n == "node_modules")
         {
             return Err(invalid("Native Node addons are not supported"));
         }
@@ -383,11 +389,7 @@ fn tree(root: &Path, current: &Path) -> Result<()> {
 }
 
 fn backend(manager: Manager) -> Result<PathBuf> {
-    let executable = match manager {
-        Manager::Npm => "npm",
-        Manager::Bun => "bun",
-        _ => return Err(invalid("Not a Node manager")),
-    };
+    let executable = manager.label();
     let mut rejected = Vec::new();
     for directory in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
@@ -441,11 +443,7 @@ fn validate_backend(path: &Path) -> Result<()> {
 
 fn command(backend: &Path, manager: Manager, root: &Path, scratch: &Path) -> Result<Command> {
     validate_backend(backend)?;
-    let expected = match manager {
-        Manager::Npm => "npm",
-        Manager::Bun => "bun",
-        _ => return Err(invalid("Not a Node manager")),
-    };
+    let expected = manager.label();
     if backend.file_name().is_none_or(|n| n != expected) {
         return Err(invalid(
             "Captured Node backend does not match selected manager",
@@ -461,6 +459,8 @@ fn command(backend: &Path, manager: Manager, root: &Path, scratch: &Path) -> Res
     cmd.env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("DO_NOT_TRACK", "1")
+        .env("COREPACK_ENABLE_NETWORK", "0")
+        .env("YARN_IGNORE_PATH", "1")
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_CACHE_HOME", home.join("cache"))
@@ -571,6 +571,45 @@ fn corroborate(
     release: &str,
     backend: &Path,
 ) -> Result<()> {
+    if manager == Manager::Yarn {
+        let global = root.join("global");
+        let receipt = read_manifest(&global.join("package.json"))?;
+        let spec = receipt["dependencies"][package]
+            .as_str()
+            .ok_or_else(|| invalid("Yarn global manifest does not claim package"))?;
+        let integrity = read_manifest(&global.join("node_modules/.yarn-integrity"))?;
+        let key = format!("{package}@{spec}");
+        let resolved = integrity["lockfileEntries"][&key].as_str().ok_or_else(|| {
+            invalid("Yarn integrity record must match the global dependency specifier exactly")
+        })?;
+        let lock = global.join("yarn.lock");
+        safe_file(&lock)?;
+        let text = fs::read_to_string(lock)?;
+        let matches = text
+            .split("\n\n")
+            .filter(|section| {
+                let mut lines = section.trim().lines();
+                let header = lines
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end_matches(':')
+                    .trim_matches('"');
+                header == key
+                    && lines.next() == Some(&format!("  version \"{release}\""))
+                    && lines.next() == Some(&format!("  resolved \"{resolved}\""))
+            })
+            .count();
+        if matches != 1
+            || !integrity["topLevelPatterns"]
+                .as_array()
+                .is_some_and(|patterns| patterns.iter().any(|p| p == &key))
+        {
+            return Err(invalid(
+                "Yarn Classic lock, integrity record and package disagree",
+            ));
+        }
+        return Ok(());
+    }
     if manager == Manager::Npm {
         let scratch = tempfile::tempdir()?;
         let output = run(command(backend, manager, root, scratch.path())?
@@ -700,6 +739,9 @@ fn sha512_integrity(path: &Path) -> Result<String> {
 }
 
 pub(super) fn discover(manager: Manager, root: &Path, entry: &Path) -> Result<Package> {
+    if manager == Manager::Pnpm {
+        return pnpm::discover(root, entry);
+    }
     discover_with_backend(manager, root, entry, backend(manager)?, true)
 }
 
@@ -749,6 +791,10 @@ fn discover_with_backend(
     tree(package_dir, package_dir)?;
     let mut bins = BTreeMap::new();
     let mut payloads = vec![package_dir.to_path_buf()];
+    for dependency in dependencies::resolve(package_dir, &modules)? {
+        tree(&dependency, &dependency)?;
+        payloads.push(dependency);
+    }
     for (bin, relative) in mappings {
         let target = package_dir.join(relative);
         let canonical = fs::canonicalize(&target)?;
@@ -770,14 +816,14 @@ fn discover_with_backend(
         {
             return Err(invalid("Incomplete or mismatched global Node bin links"));
         }
-        if manager == Manager::Bun {
+        if matches!(manager, Manager::Bun | Manager::Yarn) {
             let inner = modules.join(".bin").join(&bin);
-            if fs::symlink_metadata(&inner).is_ok() {
+            if manager == Manager::Yarn || fs::symlink_metadata(&inner).is_ok() {
                 validate_entrypoint(&inner)?;
                 if !fs::symlink_metadata(&inner)?.file_type().is_symlink()
                     || fs::canonicalize(&inner)? != canonical
                 {
-                    return Err(invalid("Conflicting Bun internal bin link"));
+                    return Err(invalid("Conflicting internal bin link"));
                 }
                 payloads.push(inner);
             }
@@ -799,7 +845,13 @@ fn discover_with_backend(
         }
     }
     corroborate(manager, root, &name, &version, &backend)?;
-    let metadata = if manager == Manager::Bun {
+    let metadata = if manager == Manager::Yarn {
+        vec![
+            root.join("global/package.json"),
+            root.join("global/yarn.lock"),
+            modules.join(".yarn-integrity"),
+        ]
+    } else if manager == Manager::Bun {
         ["package.json", "bun.lock", "bun.lockb"]
             .iter()
             .map(|n| root.join("install/global").join(n))
@@ -904,6 +956,9 @@ fn empty_destination(destination: &Path) -> Result<()> {
 }
 
 pub(super) fn import(package: &Package, destination: &Path) -> Result<()> {
+    if package.manager == Manager::Pnpm {
+        return pnpm::import(package, destination);
+    }
     revalidate(package)?;
     empty_destination(destination)?;
     if destination.starts_with(&package.root) {
@@ -911,9 +966,22 @@ pub(super) fn import(package: &Package, destination: &Path) -> Result<()> {
             "Node import destination cannot be inside source root",
         ));
     }
-    let source = modules(package.manager, &package.root)?.join(&package.name);
+    let modules = modules(package.manager, &package.root)?;
+    let source = modules.join(&package.name);
     let (_, _, bins) = manifest(&read_manifest(&source.join("package.json"))?)?;
     copy_tree(&source, &destination.join("package"))?;
+    for dependency in package.payloads.iter().skip(1).filter(|p| p.is_dir()) {
+        let relative = dependency
+            .strip_prefix(&modules)
+            .map_err(|_| invalid("Dependency is outside global node_modules"))?;
+        let target = destination.join("node_modules").join(relative);
+        fs::create_dir_all(
+            target
+                .parent()
+                .ok_or_else(|| invalid("Missing dependency parent"))?,
+        )?;
+        copy_tree(dependency, &target)?;
+    }
     fs::create_dir(destination.join("bin"))?;
     for (name, target) in bins {
         link(
@@ -922,6 +990,21 @@ pub(super) fn import(package: &Package, destination: &Path) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn yarn_global(cmd: &mut Command, root: &Path, action: &str) {
+    cmd.args([
+        "global",
+        action,
+        "--offline",
+        "--ignore-scripts",
+        "--non-interactive",
+        "--no-default-rc",
+        "--prefix",
+    ])
+    .arg(root)
+    .arg("--global-folder")
+    .arg(root.join("global"));
 }
 
 /// The lifecycle engine calls this only for an isolated source projection.
@@ -950,6 +1033,7 @@ pub(super) fn uninstall(package: &Package) -> Result<()> {
         Manager::Bun => {
             cmd.args(["remove", "--global", "--ignore-scripts"]);
         }
+        Manager::Yarn => yarn_global(&mut cmd, &package.root, "remove"),
         _ => return Err(invalid("Not a Node manager")),
     }
     run(cmd.arg(&package.name))?;
@@ -980,6 +1064,55 @@ pub(super) fn install(
     let scratch = tempfile::tempdir()?;
     let mut cmd = command(&backend, manager, destination, scratch.path())?;
     match manager {
+        Manager::Pnpm => {
+            let stage = tempfile::tempdir_in(
+                destination
+                    .parent()
+                    .ok_or_else(|| invalid("Missing generation parent"))?,
+            )?;
+            let prefix = stage.path().join("pnpm");
+            let bin = prefix.join("bin");
+            fs::create_dir_all(&bin)?;
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let paths = std::env::join_paths(std::env::split_paths(&path).chain([bin.clone()]))
+                .map_err(|_| invalid("Invalid pnpm PATH"))?;
+            cmd.env("PNPM_HOME", &prefix)
+                .env("PATH", paths)
+                .args([
+                    "add",
+                    "--global",
+                    "--ignore-scripts",
+                    "--offline",
+                    "--store-dir",
+                ])
+                .arg(stage.path().join("store"))
+                .arg(spec);
+            run(&mut cmd)?;
+            let entry = fs::read_dir(&bin)?
+                .next()
+                .transpose()?
+                .ok_or_else(|| invalid("pnpm installed no binaries"))?;
+            let mut installed = pnpm::discover(&prefix, &entry.path())?;
+            if installed.name != name || installed.version != version {
+                return Err(invalid("pnpm installed an unexpected name/version"));
+            }
+            pnpm::import(&installed, destination)?;
+            for name in installed.bins.keys() {
+                let path = destination.join("bin").join(name);
+                if crate::digest::sha256_file(&path)?
+                    != crate::digest::sha256_file(&pnpm::executable(&installed, name)?)?
+                {
+                    return Err(invalid("pnpm imported executable differs from source"));
+                }
+            }
+            for (name, path) in &mut installed.bins {
+                *path = destination.join("bin").join(name);
+            }
+            installed.root = destination.to_owned();
+            installed.payloads.clear();
+            return Ok(installed);
+        }
+        Manager::Yarn => yarn_global(&mut cmd, destination, "add"),
         Manager::Npm => {
             cmd.args([
                 "install",
@@ -1043,9 +1176,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_dependencies_including_empty_declarations_and_lifecycle_hooks() {
+    fn rejects_unsupported_dependency_kinds_and_lifecycle_hooks() {
         for field in [
-            "dependencies",
             "optionalDependencies",
             "peerDependencies",
             "bundledDependencies",
