@@ -337,6 +337,8 @@ mod tests {
     fn test_dirs_resolution() {
         let _guard = ENV_LOCK.lock().unwrap();
 
+        let original_cache = env::var_os("WAX_CACHE_DIR");
+        env::remove_var("WAX_CACHE_DIR");
         let original_home = env::var_os("HOME");
         #[cfg(windows)]
         let original_userprofile = env::var_os("USERPROFILE");
@@ -354,7 +356,11 @@ mod tests {
         let override_cache = dummy_home.join("override-cache");
         env::set_var("WAX_CACHE_DIR", &override_cache);
         assert_eq!(dirs::wax_cache_dir().unwrap(), override_cache);
-        env::remove_var("WAX_CACHE_DIR");
+        if let Some(cache) = original_cache {
+            env::set_var("WAX_CACHE_DIR", cache);
+        } else {
+            env::remove_var("WAX_CACHE_DIR");
+        }
         assert_eq!(dirs::wax_logs_dir().unwrap(), dummy_home.join(".wax/logs"));
 
         env::remove_var("HOME");

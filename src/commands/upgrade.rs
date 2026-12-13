@@ -1562,7 +1562,7 @@ mod tests {
         fs::write(cache_dir.join("formulae.json"), formulae_json).unwrap();
         fs::write(cache_dir.join("casks.json"), "[]").unwrap();
 
-        let cache = Cache::new().unwrap();
+        let cache = Cache::for_test(cache_dir);
         let outdated = get_outdated_packages(&cache).await.unwrap();
 
         assert_eq!(outdated.len(), 3);
