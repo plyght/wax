@@ -172,6 +172,7 @@ fn check_lock(
     release: &str,
     spec: &str,
     source: &Path,
+    engines: &Value,
 ) -> Result<String> {
     let lock = group.join("pnpm-lock.yaml");
     let inner = group.join("node_modules/.pnpm/lock.yaml");
@@ -220,6 +221,26 @@ fn check_lock(
     };
     let id = format!("{package}@{resolved}");
     let quote = if package.starts_with('@') { "'" } else { "" };
+    let engine_line = match engines {
+        Value::Null => String::new(),
+        Value::Object(map) if map.len() == 1 => {
+            let node = engines["node"]
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_digit() || b" .xX*<>=~^|-".contains(&b))
+                })
+                .ok_or_else(|| invalid("Unsupported pnpm Node engine range"))?;
+            let quoted = format!("    engines: {{node: '{node}'}}\n");
+            if text.contains(&quoted) {
+                quoted
+            } else {
+                format!("    engines: {{node: {node}}}\n")
+            }
+        }
+        _ => return Err(invalid("Unsupported pnpm engines")),
+    };
     // Match the whole dependency-free v9 lock. Do not silently accept extra
     // importers, dependency rows, builds, duplicate keys or YAML indirection.
     let expected = format!(
@@ -241,7 +262,7 @@ packages:
 
   {quote}{id}{quote}:
     resolution: {resolution}
-    hasBin: true
+{engine_line}    hasBin: true
 
 snapshots:
 
@@ -427,7 +448,14 @@ fn inspect(root: &Path, entry: &Path) -> Result<Installation> {
         return Err(invalid("Invalid pnpm store package path"));
     }
     tree(&source, &source)?;
-    let id = check_lock(&group, alias, &version, spec, &source)?;
+    let id = check_lock(
+        &group,
+        alias,
+        &version,
+        spec,
+        &source,
+        &installed["engines"],
+    )?;
     let map = read_manifest(&modules.join(".package-map.json"))?;
     if map
         != json!({"packages": {

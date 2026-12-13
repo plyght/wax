@@ -68,7 +68,7 @@ impl Home {
         let gzip = GzEncoder::new(fs::File::create(&path).unwrap(), Compression::default());
         let mut tar = tar::Builder::new(gzip);
         let package = format!(
-            r#"{{"name":"{name}","version":"{version}","bin":{{"{name}":"./cli.js","{name}-alias":"cli.js"}}}}"#
+            r#"{{"name":"{name}","version":"{version}","engines":{{"node":">=10"}},"bin":{{"{name}":"./cli.js","{name}-alias":"cli.js"}}}}"#
         );
         let script = "#!/usr/bin/env node\nconsole.log(require('./package.json').version);\n";
         for (name, contents, mode) in [
@@ -206,6 +206,20 @@ fn rejects_changed_claims_without_releasing_the_group() {
     );
     assert_eq!(fs::read_to_string(&alias).unwrap(), altered);
     fs::write(&alias, shim).unwrap();
+    let locks = [
+        group.join("pnpm-lock.yaml"),
+        group.join("node_modules/.pnpm/lock.yaml"),
+    ];
+    let original = fs::read_to_string(&locks[0]).unwrap();
+    let changed = original.replace(">=10", ">=22");
+    assert_ne!(original, changed);
+    for path in &locks {
+        fs::write(path, &changed).unwrap();
+    }
+    assert!(!h.migrate().status.success());
+    for path in &locks {
+        fs::write(path, &original).unwrap();
+    }
     for file in ["pnpm-lock.yaml", "node_modules/.package-map.json"] {
         let path = group.join(file);
         let original = fs::read(&path).unwrap();
