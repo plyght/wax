@@ -47,6 +47,59 @@ pub fn app_artifact_name(app: &[serde_json::Value]) -> Option<&str> {
 
 #[cfg(target_os = "macos")]
 impl AppReceipt {
+    pub(crate) async fn check_destination(
+        &self,
+        token: &str,
+        installed: &HashMap<String, InstalledCask>,
+    ) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+
+        let exists = self.present().await?;
+        let metadata = if exists {
+            Some(fs::metadata(&self.path).await?)
+        } else {
+            None
+        };
+        for (other, record) in installed {
+            if other == token {
+                continue;
+            }
+            for path in record
+                .apps
+                .iter()
+                .map(|app| app.path.as_path())
+                .chain(record.installed_paths.iter().map(Path::new))
+            {
+                let alias = if let Some(dest) = &metadata {
+                    fs::metadata(path)
+                        .await
+                        .is_ok_and(|m| m.dev() == dest.dev() && m.ino() == dest.ino())
+                } else {
+                    false
+                };
+                if path == self.path || alias {
+                    return Err(WaxError::InvalidInput(format!(
+                        "Multiple casks claim {} ({token}, {other}); leaving it untouched",
+                        self.path.display()
+                    )));
+                }
+            }
+        }
+        if exists
+            && !installed.get(token).is_some_and(|cask| {
+                cask.apps
+                    .iter()
+                    .any(|app| app.path == self.path && app.identifier == self.identifier)
+            })
+        {
+            return Err(WaxError::InstallError(format!(
+                "No verified receipt for {token} at {}; leaving it untouched",
+                self.path.display()
+            )));
+        }
+        Ok(exists)
+    }
+
     pub async fn present(&self) -> Result<bool> {
         let metadata = match fs::symlink_metadata(&self.path).await {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -498,7 +551,10 @@ impl CaskState {
         Ok(casks)
     }
 
-    pub async fn sync_from_caskrooms(&self) -> Result<HashSet<String>> {
+    pub async fn sync_from_caskrooms(
+        &self,
+        persist: bool,
+    ) -> Result<(HashMap<String, InstalledCask>, HashSet<String>)> {
         let _guard = cask_state_write_lock().lock().await;
         let _file_lock =
             CaskStateFileLock::acquire(self.legacy_state_path.with_extension("json.lock")).await?;
@@ -538,8 +594,10 @@ impl CaskState {
             }
         }
 
-        self.save(&casks).await?;
-        Ok(synced_names)
+        if persist {
+            self.save(&casks).await?;
+        }
+        Ok((casks, synced_names))
     }
 
     pub async fn save(&self, casks: &HashMap<String, InstalledCask>) -> Result<()> {
@@ -564,6 +622,7 @@ impl CaskState {
         &self,
         cask: InstalledCask,
         details: Option<&CaskDetails>,
+        mut rollback: RollbackContext,
     ) -> Result<()> {
         let _guard = cask_state_write_lock().lock().await;
         let _file_lock =
@@ -603,6 +662,7 @@ impl CaskState {
 
         casks.insert(cask.name.clone(), cask);
         self.save(&casks).await?;
+        rollback.commit();
         Ok(())
     }
 
@@ -801,6 +861,10 @@ pub struct StagingContext {
 
 pub struct RollbackContext {
     installed_paths: Vec<PathBuf>,
+    #[cfg(target_os = "macos")]
+    app_dirs: Vec<(PathBuf, std::fs::Metadata)>,
+    #[cfg(target_os = "macos")]
+    backups: Vec<(PathBuf, tempfile::TempDir)>,
     committed: bool,
 }
 
@@ -808,12 +872,32 @@ impl RollbackContext {
     pub fn new() -> Self {
         Self {
             installed_paths: Vec::new(),
+            #[cfg(target_os = "macos")]
+            app_dirs: Vec::new(),
+            #[cfg(target_os = "macos")]
+            backups: Vec::new(),
             committed: false,
         }
     }
 
     pub fn add(&mut self, path: PathBuf) {
         self.installed_paths.push(path);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare_app(&mut self, path: &Path, replace: bool) -> Result<()> {
+        if replace {
+            let backup = tempfile::tempdir_in(path.parent().ok_or_else(|| {
+                WaxError::InstallError(format!("Invalid app path: {}", path.display()))
+            })?)?;
+            std::fs::rename(path, backup.path().join("previous"))?;
+            self.backups.push((path.to_owned(), backup));
+        }
+        // Reserve the destination before ditto can merge with another install.
+        std::fs::create_dir(path)?;
+        self.app_dirs
+            .push((path.to_owned(), path.symlink_metadata()?));
+        Ok(())
     }
 
     pub fn commit(&mut self) {
@@ -823,7 +907,10 @@ impl RollbackContext {
 
 impl Drop for RollbackContext {
     fn drop(&mut self) {
-        if !self.committed && !self.installed_paths.is_empty() {
+        if self.committed {
+            return;
+        }
+        if !self.installed_paths.is_empty() {
             crate::signal::println_through_active_multi(format!(
                 "  ⚠️  rolling back {} partially installed artifact(s)...",
                 self.installed_paths.len()
@@ -836,6 +923,28 @@ impl Drop for RollbackContext {
                         let _ = std::fs::remove_file(path);
                     }
                 }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        for (path, original) in &self.app_dirs {
+            use std::os::unix::fs::MetadataExt;
+            if path
+                .symlink_metadata()
+                .is_ok_and(|m| m.dev() == original.dev() && m.ino() == original.ino())
+            {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        for (path, backup) in self.backups.drain(..).rev() {
+            if path.symlink_metadata().is_ok()
+                || std::fs::rename(backup.path().join("previous"), &path).is_err()
+            {
+                eprintln!(
+                    "Could not restore {}; backup retained at {}",
+                    path.display(),
+                    backup.keep().display()
+                );
             }
         }
     }
@@ -1496,6 +1605,7 @@ impl CaskInstaller {
         _rollback: &mut RollbackContext,
         source_rel: &str,
         _app_name: &str,
+        _token: &str,
     ) -> Result<Option<AppReceipt>> {
         #[cfg(not(target_os = "macos"))]
         {
@@ -1531,12 +1641,9 @@ impl CaskInstaller {
                     })?,
             };
 
-            // Remove existing app bundle before copying (upgrade path)
-            if receipt.present().await? {
-                tokio::fs::remove_dir_all(&app_dest).await?;
-            }
-
-            _rollback.add(app_dest.clone());
+            let installed = CaskState::new()?.load().await?;
+            let replace = receipt.check_destination(_token, &installed).await?;
+            _rollback.prepare_app(&app_dest, replace)?;
 
             crate::ui::copy_app_bundle(&source, &app_dest)?;
             strip_macos_quarantine(&app_dest);
@@ -2024,6 +2131,99 @@ pub fn detect_artifact_type_from_disposition(disposition: &str) -> Option<&'stat
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn app_install_requires_exclusive_verified_ownership_to_replace() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap().join("Recorded.app");
+        let app = AppReceipt {
+            path: path.clone(),
+            identifier: "test.recorded".into(),
+        };
+        let token = "wax-fixture-receipts";
+        let mut installed = HashMap::new();
+        assert!(!app.check_destination(token, &installed).await.unwrap());
+        std::fs::create_dir_all(path.join("Contents")).unwrap();
+        std::fs::write(path.join("Contents/Info.plist"), "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>test.recorded</string></dict></plist>").unwrap();
+        assert!(app.check_destination(token, &installed).await.is_err());
+        let mut owner: InstalledCask = serde_json::from_value(json!({
+            "name": token, "version": "1", "install_date": 0, "installed_paths": [path]
+        }))
+        .unwrap();
+        installed.insert(token.into(), owner.clone());
+        assert!(app.check_destination(token, &installed).await.is_err());
+        owner.installed_paths.clear();
+        owner.apps.push(app.clone());
+        installed.insert(token.into(), owner.clone());
+        assert!(app.check_destination(token, &installed).await.unwrap());
+        let other = "wax-fixture-other-owner";
+        owner.name = other.into();
+        installed.insert(other.into(), owner.clone());
+        assert!(app
+            .check_destination(token, &installed)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Multiple casks claim"));
+        let alias = temp.path().join("Alias.app");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        owner.apps.clear();
+        owner.installed_paths.push(alias.display().to_string());
+        installed.insert(other.into(), owner);
+        assert!(app.check_destination(token, &installed).await.is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn app_install_registration_error_removes_new_app_and_restores_upgrade() {
+        let temp = tempdir().unwrap();
+        let new = temp.path().join("Second.app");
+        let existing = temp.path().join("Recorded.app");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::write(existing.join("payload"), b"original").unwrap();
+        let mut rollback = RollbackContext::new();
+        rollback.prepare_app(&new, false).unwrap();
+        rollback.prepare_app(&existing, true).unwrap();
+        std::fs::write(existing.join("payload"), b"upgrade").unwrap();
+        // Force lock acquisition to fail before any real Caskroom access.
+        let blocked = temp.path().join("blocked");
+        std::fs::write(&blocked, b"").unwrap();
+        let state = CaskState {
+            legacy_state_path: blocked.join("installed_casks.json"),
+        };
+        let record = serde_json::from_value(json!({
+            "name": "wax-fixture-receipts", "version": "1", "install_date": 0
+        }))
+        .unwrap();
+        assert!(state
+            .add_with_details(record, None, rollback)
+            .await
+            .is_err());
+        assert!(!new.exists());
+        assert_eq!(
+            std::fs::read(existing.join("payload")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn app_install_failed_restore_preserves_backup_and_replacement() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("Recorded.app");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("payload"), b"original").unwrap();
+        let mut rollback = RollbackContext::new();
+        rollback.prepare_app(&path, true).unwrap();
+        let backup = rollback.backups[0].1.path().join("previous/payload");
+        std::fs::rename(&path, temp.path().join("Renamed.app")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("payload"), b"replacement").unwrap();
+        drop(rollback);
+        assert_eq!(std::fs::read(backup).unwrap(), b"original");
+        assert_eq!(std::fs::read(path.join("payload")).unwrap(), b"replacement");
+    }
 
     #[test]
     fn appdir_override_honours_wax_env_and_homebrew_cask_opts() {

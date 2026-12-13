@@ -27,7 +27,6 @@ pub struct ResolvedPackage {
 
 #[derive(Debug, Clone, Copy)]
 pub struct AdoptOptions {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub persist: bool,
     pub formulae: bool,
     pub casks: bool,
@@ -90,12 +89,12 @@ pub async fn sync_installed_state(
     let mut snapshot = InstalledSnapshot::default();
 
     if options.formulae {
-        let state = InstallState::new()?;
-        if let Err(e) = state.sync_from_cellar().await {
-            tracing::warn!("sync_from_cellar failed: {e}");
-        }
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut formulae = state.load().await?;
+        let mut formulae = if options.persist {
+            sync_formulae().await?
+        } else {
+            InstallState::new()?.cellar_snapshot().await?
+        };
 
         #[cfg(target_os = "linux")]
         {
@@ -104,7 +103,7 @@ pub async fn sync_installed_state(
                 formulae.entry(name).or_insert(package);
             }
             if options.persist {
-                state.save(&formulae).await?;
+                InstallState::new()?.save(&formulae).await?;
             }
         }
 
@@ -113,15 +112,15 @@ pub async fn sync_installed_state(
 
     if options.casks {
         let cask_state = CaskState::new()?;
-        let caskroom_synced_names = match cask_state.sync_from_caskrooms().await {
-            Ok(synced) => synced,
-            Err(e) => {
-                tracing::warn!("sync_from_caskrooms failed: {e}");
-                Default::default()
-            }
-        };
-        #[allow(unused_mut)]
-        let mut casks = cask_state.load().await?;
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let (mut casks, caskroom_synced_names) =
+            match cask_state.sync_from_caskrooms(options.persist).await {
+                Ok(synced) => synced,
+                Err(e) => {
+                    tracing::warn!("sync_from_caskrooms failed: {e}");
+                    (cask_state.load().await?, HashSet::new())
+                }
+            };
 
         #[cfg(target_os = "macos")]
         {
@@ -138,24 +137,13 @@ pub async fn sync_installed_state(
     Ok(snapshot)
 }
 
-/// Resolve a package name to formula or cask, adopting unmanaged installs first.
-///
-/// When `force_cask` is true, only the cask path is considered. Otherwise formulae
-/// win on name collision; if neither state has the name, discovery may still
-/// surface a manually installed app as a cask.
+/// Formulae win on name collision. Unmanaged apps are never adopted.
 pub async fn resolve_package(
     cache: &Cache,
     name: &str,
-    force_cask: bool,
+    snapshot: &InstalledSnapshot,
 ) -> Result<ResolvedPackage> {
     let short = short_package_name(name);
-
-    if force_cask {
-        let snapshot = sync_installed_state(cache, AdoptOptions::casks_only()).await?;
-        return lookup_cask(cache, &snapshot.casks, name, short).await;
-    }
-
-    let snapshot = sync_installed_state(cache, AdoptOptions::default()).await?;
 
     if let Some(pkg) = snapshot
         .formulae

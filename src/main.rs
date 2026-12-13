@@ -671,6 +671,7 @@ async fn execute_upgrade(
             || system
             || user
             || global
+            || vulnerable
             || ask
         {
             return Err(WaxError::InvalidInput("Upgrade migrated tools separately from formulae and system packages; use wax tools upgrade for local artifacts".into()));

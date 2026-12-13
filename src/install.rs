@@ -303,6 +303,11 @@ impl InstallState {
     }
 
     pub async fn sync_from_cellar(&self) -> Result<()> {
+        let packages = self.cellar_snapshot().await?;
+        self.save(&packages).await
+    }
+
+    pub async fn cellar_snapshot(&self) -> Result<HashMap<String, InstalledPackage>> {
         let mut packages = self.load().await?;
         let mut found_packages = std::collections::HashSet::new();
 
@@ -345,8 +350,7 @@ impl InstallState {
         }
 
         packages.retain(|name, _| found_packages.contains(name));
-        self.save(&packages).await?;
-        Ok(())
+        Ok(packages)
     }
 
     async fn scan_cellar_and_update(

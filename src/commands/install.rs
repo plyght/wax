@@ -2436,7 +2436,7 @@ async fn install_casks(
             };
 
             match installed_cask {
-                Ok(installed_cask) => {
+                Ok(()) => {
                     if !quiet {
                         let _ = multi.println(format!(
                             "{} {} (cask) {}",
@@ -2445,7 +2445,7 @@ async fn install_casks(
                             style(&details.version).dim()
                         ));
                     }
-                    Ok((name, installed_cask, details))
+                    Ok(())
                 }
                 Err(e) => Err(CaskPipelineFail::Install { name, err: e }),
             }
@@ -2453,41 +2453,10 @@ async fn install_casks(
     }
 
     let mut pipeline_outcomes = Vec::new();
-    let mut successful_casks: Vec<(String, InstalledCask, crate::api::CaskDetails)> = Vec::new();
     while let Some(join_res) = pipeline_tasks.join_next().await {
         match join_res {
-            Ok(Ok((name, installed_cask, details))) => {
-                successful_casks.push((name, installed_cask, details));
-            }
-            Ok(Err(e)) => pipeline_outcomes.push(Err(e)),
+            Ok(outcome) => pipeline_outcomes.push(outcome),
             Err(e) => eprintln!("{} task error: {}", style("✗").red(), e),
-        }
-    }
-
-    // Serialize cask state updates to avoid file corruption from concurrent writes.
-    if !successful_casks.is_empty() {
-        let cask_state = CaskState::new().map_err(|e| WaxError::InstallError(e.to_string()))?;
-        for (name, installed_cask, details) in successful_casks {
-            let cask_name = installed_cask.name.clone();
-            let cask_version = installed_cask.version.clone();
-            let installed_paths = installed_cask.installed_paths.clone();
-            if let Err(e) = cask_state
-                .add_with_details(installed_cask, Some(&details))
-                .await
-            {
-                // State save failed after files were installed: undo what we
-                // installed so we don't leave a ghost cask (files, no state).
-                for p in &installed_paths {
-                    let _ = tokio::fs::remove_dir_all(p).await;
-                }
-                let version_dir = CaskState::caskroom_dir()
-                    .join(&cask_name)
-                    .join(&cask_version);
-                let _ = tokio::fs::remove_dir_all(&version_dir).await;
-                pipeline_outcomes.push(Err(CaskPipelineFail::Install { name, err: e }));
-            } else {
-                pipeline_outcomes.push(Ok(()));
-            }
         }
     }
 
@@ -2744,7 +2713,7 @@ async fn install_from_downloaded(
     artifact_type: &str,
     download_path: &std::path::Path,
     line: &ProgressBar,
-) -> Result<InstalledCask> {
+) -> Result<()> {
     let installer = CaskInstaller::new();
 
     macro_rules! step {
@@ -2796,7 +2765,7 @@ async fn install_from_downloaded(
                         })?;
                         apps.extend(
                             installer
-                                .install_app(&staging, &mut rollback, source, target)
+                                .install_app(&staging, &mut rollback, source, target, &cask.token)
                                 .await?,
                         );
                     }
@@ -3187,7 +3156,7 @@ async fn install_from_downloaded(
             if let Some(name) = found {
                 apps.extend(
                     installer
-                        .install_app(&staging, &mut rollback, &name, &name)
+                        .install_app(&staging, &mut rollback, &name, &name, &cask.token)
                         .await?,
                 );
             }
@@ -3200,9 +3169,7 @@ async fn install_from_downloaded(
     }
 
     step!("registering...");
-    rollback.commit();
-
-    Ok(InstalledCask {
+    let installed = InstalledCask {
         name: cask.token.clone(),
         version: cask.version.clone(),
         install_date: std::time::SystemTime::now()
@@ -3220,7 +3187,10 @@ async fn install_from_downloaded(
             .and_then(|app| app.path.file_name()?.to_str().map(str::to_owned)),
         apps,
         installed_paths,
-    })
+    };
+    CaskState::new()?
+        .add_with_details(installed, Some(cask), rollback)
+        .await
 }
 
 #[cfg(test)]

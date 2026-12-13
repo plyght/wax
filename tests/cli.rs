@@ -799,7 +799,10 @@ mod cask_receipt_regressions {
             b"keep this payload"
         );
         assert_eq!(fs::read(auxiliary).unwrap(), b"keep this file");
-        f.assert_receipt_retained();
+        assert_eq!(
+            fs::read_to_string(&f.state).unwrap(),
+            f.receipts.to_string()
+        );
     }
 
     #[test]
@@ -986,6 +989,22 @@ fn severity_requires_vulnerable_and_vulnerable_rejects_self() {
             "wax {args:?} should be a usage error"
         );
     }
+}
+
+#[test]
+fn formula_only_upgrade_filters_reject_migrated_tools() {
+    let home = tempfile::tempdir().unwrap();
+    let out = wax_with_home(home.path())
+        .args([
+            "upgrade",
+            "--vulnerable",
+            "--dry-run",
+            "cargo/waxpkg@0.20.31",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Upgrade migrated tools separately"));
 }
 
 #[test]

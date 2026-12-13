@@ -1,6 +1,4 @@
-#[cfg(not(target_os = "windows"))]
-use crate::adopt::AdoptOptions;
-use crate::adopt::{self, PackageKind};
+use crate::adopt::{self, AdoptOptions, PackageKind};
 use crate::cache::Cache;
 use crate::cask::CaskState;
 use crate::error::{Result, WaxError};
@@ -62,8 +60,14 @@ pub async fn uninstall(
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let snapshot =
-                adopt::sync_installed_state(cache, AdoptOptions::formulae_only()).await?;
+            let snapshot = adopt::sync_installed_state(
+                cache,
+                AdoptOptions {
+                    persist: !dry_run,
+                    ..AdoptOptions::formulae_only()
+                },
+            )
+            .await?;
             let mut names: Vec<String> = snapshot.formulae.keys().cloned().collect();
             names.sort();
             names
@@ -136,7 +140,16 @@ async fn uninstall_impl(
         return Err(WaxError::NotInstalled(formula_name.to_string()));
     }
 
-    let resolved = adopt::resolve_package(cache, formula_name, cask).await?;
+    let snapshot = adopt::sync_installed_state(
+        cache,
+        AdoptOptions {
+            persist: !dry_run,
+            formulae: !cask,
+            casks: true,
+        },
+    )
+    .await?;
+    let resolved = adopt::resolve_package(cache, formula_name, &snapshot).await?;
     if resolved.kind == PackageKind::Cask {
         return uninstall_cask(cache, &resolved.name, dry_run, start, quiet).await;
     }
@@ -145,7 +158,7 @@ async fn uninstall_impl(
         .formula
         .ok_or_else(|| WaxError::NotInstalled(formula_name.to_string()))?;
     let state = InstallState::new()?;
-    let installed_packages = state.load().await?;
+    let installed_packages = snapshot.formulae;
 
     let formulae = cache.load_formulae().await?;
     let dependents: Vec<String> = formulae
@@ -339,17 +352,6 @@ async fn uninstall_cask(
     start: std::time::Instant,
     quiet: bool,
 ) -> Result<()> {
-    let state = CaskState::new()?;
-    let installed_casks = state.load().await?;
-
-    let short_name = adopt::short_package_name(cask_name);
-
-    let cask = installed_casks
-        .get(cask_name)
-        .or_else(|| installed_casks.get(short_name))
-        .cloned()
-        .ok_or_else(|| WaxError::NotInstalled(cask_name.to_string()))?;
-
     if dry_run {
         if !quiet {
             println!("- {} (cask)", cask_name);
@@ -361,6 +363,13 @@ async fn uninstall_cask(
         }
         return Ok(());
     }
+
+    let state = CaskState::new()?;
+    let installed_casks = state.load().await?;
+    let short_name = adopt::short_package_name(cask_name);
+    let cask = installed_casks
+        .get(cask_name)
+        .ok_or_else(|| WaxError::NotInstalled(cask_name.to_string()))?;
 
     let details = match cache.load_all_casks().await {
         Ok(casks)
@@ -379,8 +388,6 @@ async fn uninstall_cask(
     let artifacts = details.as_ref().and_then(|d| d.artifacts.as_deref());
     #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::MetadataExt;
-
         if cask.apps.is_empty()
             && (cask.app_name.is_some()
                 || cask.artifact_type.is_none()
@@ -393,43 +400,15 @@ async fn uninstall_cask(
             return Err(WaxError::InvalidInput(format!("No verified app receipt for {cask_name}; use the original installer or remove it manually")));
         }
         for app in &cask.apps {
-            let metadata = tokio::fs::metadata(&app.path).await.ok();
-            for (_, record) in installed_casks
-                .iter()
-                .filter(|(other, _)| *other != cask_name)
-            {
-                for path in record
-                    .apps
-                    .iter()
-                    .map(|r| r.path.as_path())
-                    .chain(record.installed_paths.iter().map(Path::new))
-                {
-                    let same_app = path == app.path
-                        || match (&metadata, tokio::fs::metadata(path).await) {
-                            (Some(expected), Ok(actual)) => {
-                                expected.dev() == actual.dev() && expected.ino() == actual.ino()
-                            }
-                            _ => false,
-                        };
-                    if same_app {
-                        return Err(WaxError::InvalidInput(format!(
-                            "Multiple casks claim {}; leaving it untouched",
-                            app.path.display()
-                        )));
-                    }
-                }
-            }
-            app.present().await?;
+            app.check_destination(cask_name, &installed_casks).await?;
         }
     }
-    if cask
-        .installed_paths
-        .iter()
-        .any(|p| Path::new(p).extension().is_some_and(|ext| ext == "app"))
-    {
-        return Err(WaxError::InvalidInput(format!(
-            "Unverified legacy app path for {cask_name}; remove it manually"
-        )));
+    for path in &cask.installed_paths {
+        if crate::cask_uninstall::touches_app(Path::new(path))? {
+            return Err(WaxError::InvalidInput(format!(
+                "Unverified legacy app path for {cask_name}; remove it manually"
+            )));
+        }
     }
     let directives = artifacts
         .map(crate::cask_uninstall::parse)

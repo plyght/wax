@@ -208,6 +208,46 @@ fn glob(pattern: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Checks whether removing this path would touch an app requiring a verified receipt.
+/// Missing paths still get the lexical check. Skip removal if inspection fails.
+pub(crate) fn touches_app(path: &Path) -> std::io::Result<bool> {
+    let is_app = |p: &Path| {
+        p.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    };
+    if path.ancestors().any(is_app) {
+        return Ok(true);
+    }
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if let Some(parent) = path.parent() {
+        if parent.canonicalize()?.ancestors().any(is_app) {
+            return Ok(true);
+        }
+    }
+    // Removing a symlink removes the link itself, not its target.
+    if !metadata.is_dir() {
+        return Ok(false);
+    }
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                let child = entry.path();
+                if is_app(&child) {
+                    return Ok(true);
+                }
+                pending.push(child);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn run_quiet(program: &str, args: &[&str]) -> bool {
     Command::new(program)
         .args(args)
@@ -443,16 +483,33 @@ pub fn run(d: &Directives) -> Vec<String> {
             remove_pkg(&id, &mut warnings);
         }
     }
-    for path in &d.delete {
-        match expand(path) {
-            Some(p) => glob(&p).iter().for_each(|m| remove_path(m, &mut warnings)),
-            None => warnings.push(format!("skipping unsafe delete path {path}")),
-        }
-    }
-    for path in &d.trash {
-        match expand(path) {
-            Some(p) => glob(&p).iter().for_each(|m| trash_path(m, &mut warnings)),
-            None => warnings.push(format!("skipping unsafe trash path {path}")),
+    for (action, paths) in [("delete", &d.delete), ("trash", &d.trash)] {
+        for path in paths {
+            let Some(pattern) = expand(path) else {
+                warnings.push(format!("skipping unsafe {action} path {path}"));
+                continue;
+            };
+            for target in glob(&pattern) {
+                if is_protected(&target) {
+                    warnings.push(format!(
+                        "refusing to {action} protected path {}",
+                        target.display()
+                    ));
+                    continue;
+                }
+                match touches_app(&target) {
+                    Ok(true) => warnings.push(format!(
+                        "refusing to {action} {}: app removal requires a verified receipt",
+                        target.display()
+                    )),
+                    Err(err) => warnings.push(format!(
+                        "skipping {action}: cannot check {} for apps: {err}",
+                        target.display()
+                    )),
+                    Ok(false) if action == "delete" => remove_path(&target, &mut warnings),
+                    Ok(false) => trash_path(&target, &mut warnings),
+                }
+            }
         }
     }
     for path in &d.rmdir {
@@ -469,3 +526,62 @@ pub fn run(d: &Directives) -> Vec<String> {
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod bundle_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn missing_paths_still_protect_app_names() {
+        let base = tempfile::tempdir().unwrap();
+        assert!(!touches_app(&base.path().join("missing/data")).unwrap());
+        assert!(touches_app(&base.path().join("Foo.app/Contents")).unwrap());
+    }
+
+    #[test]
+    fn delete_and_trash_skip_apps_and_contents_after_glob_expansion() {
+        let _guard = crate::install::HOME_MUTEX.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("HOME");
+        let app = home.path().join("Foo.ApP");
+        fs::create_dir_all(app.join("Contents")).unwrap();
+        fs::write(app.join("Contents/data"), "x").unwrap();
+        fs::write(home.path().join("Foo.app.log"), "x").unwrap();
+        fs::write(home.path().join("Foo.cache"), "x").unwrap();
+        std::env::set_var("HOME", home.path());
+        let warnings = run(&Directives {
+            delete: vec!["~/Foo.ApP/Contents/data".into(), "~/Foo.*".into()],
+            trash: vec!["~/Foo.ApP/Contents/*".into(), "~/Foo.ApP".into()],
+            ..Directives::default()
+        });
+        match previous {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        assert!(app.join("Contents/data").exists());
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(!home.path().join("Foo.app.log").exists());
+        assert!(!home.path().join("Foo.cache").exists());
+    }
+
+    #[test]
+    fn delete_skips_containing_directories_and_symlinked_app_parents() {
+        let base = tempfile::tempdir().unwrap();
+        let parent = base.path().join("Foo");
+        let contents = parent.join("Foo.app/Contents");
+        fs::create_dir_all(&contents).unwrap();
+        fs::write(contents.join("data"), "x").unwrap();
+        let alias = base.path().join("alias");
+        std::os::unix::fs::symlink(&contents, &alias).unwrap();
+        let warnings = run(&Directives {
+            delete: vec![
+                format!("{}/*", alias.display()),
+                parent.display().to_string(),
+            ],
+            ..Directives::default()
+        });
+        assert!(contents.join("data").exists());
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+    }
+}
