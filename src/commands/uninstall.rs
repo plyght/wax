@@ -217,6 +217,14 @@ async fn uninstall_package_direct(
     quiet: bool,
     prefix: &str,
 ) -> Result<()> {
+    let install_mode = package.install_mode;
+    let cellar = install_mode.cellar_path()?;
+    let formula_dir = cellar.join(formula_name);
+    let versions = if formula_dir.exists() {
+        crate::install::keg_versions(&formula_dir).await?
+    } else {
+        Vec::new()
+    };
     if dry_run {
         if !quiet {
             println!(
@@ -225,6 +233,11 @@ async fn uninstall_package_direct(
                 style(formula_name).magenta(),
                 style(&package.version).dim()
             );
+            for version in &versions {
+                if version != &package.version {
+                    println!("{prefix}would also remove {formula_name}@{version}");
+                }
+            }
         }
         return Ok(());
     }
@@ -252,9 +265,6 @@ async fn uninstall_package_direct(
         None
     };
 
-    let install_mode = package.install_mode;
-    let cellar = install_mode.cellar_path()?;
-
     if let Some(ref pb) = spinner {
         pb.set_message(format!(
             "{}removing {} {}",
@@ -263,14 +273,10 @@ async fn uninstall_package_direct(
             style("unlinking...").dim()
         ));
     }
-    remove_symlinks(
-        formula_name,
-        &package.version,
-        &cellar,
-        false, /* dry_run */
-        install_mode,
-    )
-    .await?;
+    // The entire rack is removed, including files unique to inactive kegs.
+    for version in versions {
+        remove_symlinks(formula_name, &version, &cellar, false, install_mode).await?;
+    }
 
     if let Some(ref pb) = spinner {
         pb.set_message(format!(
@@ -280,7 +286,6 @@ async fn uninstall_package_direct(
             style("deleting files...").dim()
         ));
     }
-    let formula_dir = cellar.join(formula_name);
     if formula_dir.exists() {
         tokio::fs::remove_dir_all(&formula_dir).await.map_err(|e| {
             crate::error::WaxError::InstallError(format!(

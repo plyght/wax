@@ -1196,6 +1196,89 @@ fn list_with_query_exits_zero() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn active_keg_drives_list_outdated_link_and_uninstall() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let prefix = root.join(".local/wax");
+    let rack = prefix.join("Cellar/wax-a-listtest");
+    let cache = root.join(".wax/cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("casks.json"), "[]").unwrap();
+    fs::write(cache.join("formulae.json"), r#"[{"name":"wax-a-listtest","full_name":"wax-a-listtest","homepage":"","versions":{"stable":"2.52.0","bottle":false}}]"#).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    fs::write(
+        cache.join("metadata.json"),
+        serde_json::json!({"last_updated":now,"formula_count":1,"cask_count":0}).to_string(),
+    )
+    .unwrap();
+    for (version, tool) in [("2.51.0", "tool"), ("2.52.0", "other")] {
+        let bin = rack.join(version).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join(tool), version).unwrap();
+    }
+    fs::create_dir_all(prefix.join("opt")).unwrap();
+    let opt = prefix.join("opt/wax-a-listtest");
+    symlink("../Cellar/wax-a-listtest/2.51.0", &opt).unwrap();
+    let run = |args: &[&str]| {
+        let out = wax_with_home(&root)
+            .current_dir(&root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("CI", "1")
+            .env("WAX_CACHE_DIR", &cache)
+            .env_remove("WAX_TEST_CELLAR")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for args in [
+        &["list", "wax-a-listtest"][..],
+        &["list", "--user", "wax-a-listtest"],
+    ] {
+        let listing = run(args);
+        assert!(
+            listing.contains("wax-a-listtest 2.51.0") && !listing.contains("2.52.0"),
+            "{listing}"
+        );
+    }
+    assert!(run(&["outdated", "--user"]).contains("2.51.0 → 2.52.0"));
+    assert!(run(&["outdated"]).contains("2.51.0 → 2.52.0"));
+    assert!(!run(&["cleanup", "--dry-run"]).contains("wax-a-listtest@2.51.0"));
+    run(&["link", "wax-a-listtest"]);
+    assert_eq!(
+        fs::read_to_string(prefix.join("bin/tool")).unwrap(),
+        "2.51.0"
+    );
+    symlink(rack.join("2.52.0/bin/other"), prefix.join("bin/other")).unwrap();
+    let preview = run(&["uninstall", "--dry-run", "wax-a-listtest"]);
+    assert!(
+        preview.contains("would remove wax-a-listtest@2.51.0"),
+        "{preview}"
+    );
+    assert!(
+        preview.contains("would also remove wax-a-listtest@2.52.0"),
+        "{preview}"
+    );
+    assert!(opt.is_symlink());
+    run(&["uninstall", "wax-a-listtest"]);
+    assert!(!rack.exists());
+    for link in [opt, prefix.join("bin/tool"), prefix.join("bin/other")] {
+        assert!(!link.is_symlink(), "{}", link.display());
+    }
+}
+
 /// Hermetic Cellar layout via `WAX_TEST_CELLAR` (see `commands/list.rs`).
 #[cfg(not(windows))]
 #[test]

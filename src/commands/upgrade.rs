@@ -1278,55 +1278,6 @@ async fn upgrade_cask_internal(cache: &Cache, cask_name: &str) -> Result<()> {
     Ok(())
 }
 
-async fn load_packages_from_scope(
-    mode: InstallMode,
-) -> Result<HashMap<String, crate::install::InstalledPackage>> {
-    let cellar = match mode {
-        InstallMode::User => crate::ui::dirs::home_dir()?
-            .join(".local")
-            .join("wax")
-            .join("Cellar"),
-        InstallMode::Global => homebrew_prefix().join("Cellar"),
-    };
-    let mut packages = HashMap::new();
-    if !cellar.exists() {
-        return Ok(packages);
-    }
-    let mut entries = tokio::fs::read_dir(&cellar).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        if !entry.file_type().await?.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        let mut versions = Vec::new();
-        let mut version_entries = tokio::fs::read_dir(entry.path()).await?;
-        while let Some(version_entry) = version_entries.next_entry().await? {
-            if version_entry.file_type().await?.is_dir() {
-                versions.push(version_entry.file_name().to_string_lossy().to_string());
-            }
-        }
-        if versions.is_empty() {
-            continue;
-        }
-        crate::version::sort_versions(&mut versions);
-        packages.insert(
-            name.clone(),
-            crate::install::InstalledPackage {
-                name,
-                version: versions.last().cloned().unwrap_or_default(),
-                platform: detect_platform(),
-                install_date: 0,
-                install_mode: mode,
-                from_source: false,
-                bottle_rebuild: 0,
-                bottle_sha256: None,
-                pinned: false,
-            },
-        );
-    }
-    Ok(packages)
-}
-
 pub async fn get_outdated_packages(cache: &Cache) -> Result<Vec<OutdatedPackage>> {
     get_outdated_packages_scoped(cache, None).await
 }
@@ -1336,10 +1287,10 @@ pub async fn get_outdated_packages_scoped(
     scope: Option<InstallMode>,
 ) -> Result<Vec<OutdatedPackage>> {
     let state = InstallState::new()?;
-    state.sync_from_cellar().await?;
     let installed_packages = if let Some(mode) = scope {
-        load_packages_from_scope(mode).await?
+        InstallState::scan_cellar(&mode.cellar_path()?, mode, &state.load().await?).await?
     } else {
+        state.sync_from_cellar().await?;
         state.load().await?
     };
 
@@ -1489,7 +1440,7 @@ mod tests {
             version: "1.0.0".to_string(),
             platform: "arm64_mac".to_string(),
             install_date: 0,
-            install_mode: InstallMode::Global,
+            install_mode: InstallMode::User,
             from_source: false,
             bottle_rebuild: 0,
             bottle_sha256: Some(sha.to_string()),
@@ -1563,6 +1514,11 @@ mod tests {
         fs::write(cache_dir.join("casks.json"), "[]").unwrap();
 
         let cache = Cache::for_test(cache_dir);
+        let scoped = super::get_outdated_packages_scoped(&cache, Some(InstallMode::User))
+            .await
+            .unwrap();
+        assert!(scoped.iter().any(|pkg| pkg.name == "pkg-sha"));
+        assert!(!scoped.iter().any(|pkg| pkg.name == "pkg-pinned"));
         let outdated = get_outdated_packages(&cache).await.unwrap();
 
         assert_eq!(outdated.len(), 3);

@@ -1,4 +1,4 @@
-use crate::bottle::homebrew_prefix;
+use crate::adopt::{self, AdoptOptions};
 use crate::cache::Cache;
 use crate::cask::CaskState;
 use crate::commands::upgrade::{get_outdated_packages, upgrade as run_upgrade};
@@ -49,7 +49,7 @@ fn validate_cellar_path(path: &std::path::Path) -> Result<PathBuf> {
 
 #[cfg_attr(target_os = "windows", allow(unreachable_code))]
 async fn collect_installed_rows(
-    _cache: &Cache,
+    cache: &Cache,
     scope: Option<InstallMode>,
 ) -> Result<Vec<InstalledRow>> {
     #[cfg(target_os = "windows")]
@@ -77,34 +77,7 @@ async fn collect_installed_rows(
 
     let test_cellar = std::env::var_os(WAX_TEST_CELLAR_ENV);
 
-    let (cellar_path, skip_casks) = if let Some(ref raw) = test_cellar {
-        let pb = PathBuf::from(raw);
-        validate_cellar_path(&pb)?;
-        (pb, true)
-    } else if scope == Some(InstallMode::User) {
-        (
-            crate::ui::dirs::home_dir()?
-                .join(".local")
-                .join("wax")
-                .join("Cellar"),
-            true,
-        )
-    } else if scope == Some(InstallMode::Global) {
-        (homebrew_prefix().join("Cellar"), false)
-    } else {
-        let candidates = [
-            homebrew_prefix().join("Cellar"),
-            crate::ui::dirs::home_dir()
-                .unwrap_or_else(|_| homebrew_prefix())
-                .join(".local/wax/Cellar"),
-        ];
-        let cellar_path = candidates
-            .iter()
-            .find(|p| p.exists())
-            .cloned()
-            .unwrap_or_else(|| homebrew_prefix().join("Cellar"));
-        (cellar_path, false)
-    };
+    let skip_casks = test_cellar.is_some();
 
     let cask_state = CaskState::new()?;
     let installed_casks: HashMap<_, _> = if skip_casks || scope == Some(InstallMode::User) {
@@ -117,87 +90,57 @@ async fn collect_installed_rows(
     // which save discovered casks to CaskState for persistence.
     // List here only shows what's in CaskState.
 
-    let install_state = InstallState::new()?;
-    let installed_packages = install_state.load().await?;
+    let installed_packages = if let Some(raw) = test_cellar {
+        let cellar = validate_cellar_path(&PathBuf::from(raw))?;
+        InstallState::scan_cellar(
+            &cellar,
+            scope.unwrap_or(InstallMode::Global),
+            &InstallState::new()?.load().await?,
+        )
+        .await?
+    } else if let Some(mode) = scope {
+        InstallState::scan_cellar(
+            &mode.cellar_path()?,
+            mode,
+            &InstallState::new()?.load().await?,
+        )
+        .await?
+    } else {
+        adopt::sync_installed_state(
+            cache,
+            AdoptOptions {
+                persist: false,
+                ..AdoptOptions::formulae_only()
+            },
+        )
+        .await?
+        .formulae
+    };
 
     let mut rows = Vec::new();
 
-    if skip_casks || scope.is_some() {
-        if cellar_path.exists() {
-            let mut entries = tokio::fs::read_dir(&cellar_path).await?;
+    for (package_name, package) in installed_packages {
+        let line = if package.from_source {
+            format!(
+                "{} {} {}",
+                style(package_name.as_str()).magenta(),
+                style(&package.version).dim(),
+                style("(source)").yellow()
+            )
+        } else {
+            format!(
+                "{} {}",
+                style(package_name.as_str()).magenta(),
+                style(&package.version).dim()
+            )
+        };
 
-            while let Some(entry) = entries.next_entry().await? {
-                if entry.file_type().await?.is_dir() {
-                    let package_name = entry.file_name().to_string_lossy().to_string();
-
-                    let mut versions = Vec::new();
-                    let mut version_entries = tokio::fs::read_dir(entry.path()).await?;
-                    while let Some(version_entry) = version_entries.next_entry().await? {
-                        if version_entry.file_type().await?.is_dir() {
-                            versions.push(version_entry.file_name().to_string_lossy().to_string());
-                        }
-                    }
-
-                    let from_source = installed_packages
-                        .get(&package_name)
-                        .filter(|p| scope.is_none() || Some(p.install_mode) == scope)
-                        .map(|p| p.from_source)
-                        .unwrap_or(false);
-
-                    let version_str = versions.join(", ");
-                    let line = if from_source {
-                        format!(
-                            "{} {} {}",
-                            style(&package_name).magenta(),
-                            style(&version_str).dim(),
-                            style("(source)").yellow()
-                        )
-                    } else {
-                        format!(
-                            "{} {}",
-                            style(&package_name).magenta(),
-                            style(&version_str).dim()
-                        )
-                    };
-
-                    rows.push(InstalledRow {
-                        name: package_name,
-                        line,
-                        is_cask: false,
-                        is_windows: false,
-                    });
-                }
-            }
-        }
-    } else {
-        let mut package_list: Vec<_> = installed_packages
-            .iter()
-            .filter(|(_, package)| scope.is_none() || Some(package.install_mode) == scope)
-            .collect();
-        package_list.sort_by_key(|(name, _)| *name);
-        for (package_name, package) in package_list {
-            let line = if package.from_source {
-                format!(
-                    "{} {} {}",
-                    style(package_name.as_str()).magenta(),
-                    style(&package.version).dim(),
-                    style("(source)").yellow()
-                )
-            } else {
-                format!(
-                    "{} {}",
-                    style(package_name.as_str()).magenta(),
-                    style(&package.version).dim()
-                )
-            };
-
-            rows.push(InstalledRow {
-                name: package_name.clone(),
-                line,
-                is_cask: false,
-                is_windows: false,
-            });
-        }
+        rows.push(InstalledRow {
+            name: package_name,
+            line,
+            is_cask: false,
+            is_windows: false,
+        });
     }
 
     let mut cask_list: Vec<_> = installed_casks.iter().collect();

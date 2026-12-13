@@ -136,6 +136,15 @@ wax ls              # Shorthand
 - Detects both Homebrew and Wax installations
 - Sorts alphabetically
 
+When a formula has multiple installed versions (kegs), `list`, `outdated`,
+`link`, and `unlink` use the version selected by `opt/<name>` in that prefix.
+If that link is missing or invalid, Wax checks `var/homebrew/linked/<name>`,
+then falls back to the newest installed version. A link must resolve to a
+version directory directly under `Cellar/<name>`. Wax does not infer a version
+from individual executables on `PATH`. `cleanup` keeps both the selected keg
+and the newest keg. Use `--user` or `--global` with `list` and `outdated` to
+inspect duplicate names separately; otherwise the user installation wins.
+
 **Output:**
 ```
 Installed packages (3):
@@ -342,6 +351,10 @@ User mode (--user):
 ### uninstall
 
 Remove an installed formula or cask.
+
+Formula removal unlinks and deletes **all installed versions** in the selected
+Cellar, not just the active keg. `--dry-run` lists the selected version first,
+then any additional versions that would be removed.
 
 ```bash
 wax uninstall <name> [OPTIONS]

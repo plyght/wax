@@ -1,4 +1,4 @@
-use crate::bottle::{detect_platform, homebrew_prefix, run_command_with_timeout, SafeCommand};
+use crate::bottle::{detect_platform, homebrew_prefix};
 use crate::error::{Result, WaxError};
 use crate::sudo;
 use crate::ui::dirs;
@@ -294,117 +294,98 @@ impl InstallState {
         cache.load_all_formulae().await
     }
 
-    fn detect_install_mode(&self, cellar: &Path) -> InstallMode {
-        if cellar.starts_with("/opt/homebrew") || cellar.starts_with("/usr/local") {
-            InstallMode::Global
-        } else {
-            InstallMode::User
-        }
-    }
-
     pub async fn sync_from_cellar(&self) -> Result<()> {
         let packages = self.cellar_snapshot().await?;
         self.save(&packages).await
     }
 
     pub async fn cellar_snapshot(&self) -> Result<HashMap<String, InstalledPackage>> {
-        let mut packages = self.load().await?;
-        let mut found_packages = std::collections::HashSet::new();
-
-        let os = std::env::consts::OS;
-        let arch = std::env::consts::ARCH;
-
-        let mut candidates = if let Some(prefix_str) =
-            run_command_with_timeout(SafeCommand::Brew, &["--prefix"], 2)
-        {
-            vec![PathBuf::from(prefix_str.trim())]
-        } else {
-            match os {
-                "macos" => match arch {
-                    "aarch64" => vec![PathBuf::from("/opt/homebrew")],
-                    _ => vec![PathBuf::from("/usr/local")],
-                },
-                "linux" => vec![PathBuf::from("/home/linuxbrew/.linuxbrew")],
-                _ => vec![PathBuf::from("/usr/local")],
-            }
-        };
-
-        // De-duplicate candidates
-        let mut seen_paths = std::collections::HashSet::new();
-        candidates.retain(|p| seen_paths.insert(p.clone()));
-
-        for path in candidates {
-            let cellar = path.join("Cellar");
-            if cellar.exists() {
-                self.scan_cellar_and_update(&cellar, &mut packages, &mut found_packages)
-                    .await?;
-            }
+        let saved = self.load().await?;
+        let mut packages = HashMap::new();
+        for mode in [InstallMode::Global, InstallMode::User] {
+            let cellar = mode.cellar_path()?;
+            packages.extend(Self::scan_cellar(&cellar, mode, &saved).await?);
         }
-
-        if let Ok(home) = dirs::home_dir() {
-            let wax_user_cellar = home.join(".local/wax/Cellar");
-            if wax_user_cellar.exists() {
-                self.scan_cellar_and_update(&wax_user_cellar, &mut packages, &mut found_packages)
-                    .await?;
-            }
-        }
-
-        packages.retain(|name, _| found_packages.contains(name));
         Ok(packages)
     }
 
-    async fn scan_cellar_and_update(
-        &self,
+    pub async fn scan_cellar(
         cellar: &Path,
-        packages: &mut HashMap<String, InstalledPackage>,
-        found_packages: &mut std::collections::HashSet<String>,
-    ) -> Result<()> {
-        let mut entries = tokio::fs::read_dir(cellar).await?;
-
+        mode: InstallMode,
+        saved: &HashMap<String, InstalledPackage>,
+    ) -> Result<HashMap<String, InstalledPackage>> {
+        let mut packages = HashMap::new();
+        if !cellar.exists() {
+            return Ok(packages);
+        }
+        let mut entries = fs::read_dir(cellar).await?;
         while let Some(entry) = entries.next_entry().await? {
-            if entry.file_type().await?.is_dir() {
-                let package_name = entry.file_name().to_string_lossy().to_string();
+            if !entry.file_type().await?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(version) = active_keg(cellar, &name).await? else {
+                continue;
+            };
+            let previous = saved.get(&name).filter(|p| p.install_mode == mode);
+            let package = previous
+                .filter(|p| p.version == version)
+                .cloned()
+                .unwrap_or_else(|| InstalledPackage {
+                    name: name.clone(),
+                    version,
+                    platform: detect_platform(),
+                    install_date: 0,
+                    install_mode: mode,
+                    from_source: false,
+                    bottle_rebuild: 0,
+                    bottle_sha256: None,
+                    pinned: previous.is_some_and(|p| p.pinned),
+                });
+            packages.insert(name, package);
+        }
+        Ok(packages)
+    }
+}
 
-                let mut versions = Vec::new();
-                let mut version_entries = tokio::fs::read_dir(entry.path()).await?;
-                while let Some(version_entry) = version_entries.next_entry().await? {
-                    if version_entry.file_type().await?.is_dir() {
-                        versions.push(version_entry.file_name().to_string_lossy().to_string());
-                    }
-                }
-
-                if !versions.is_empty() {
-                    sort_versions(&mut versions);
-                    let Some(version) = versions.last().cloned() else {
-                        continue;
-                    };
-
-                    found_packages.insert(package_name.clone());
-                    if let Some(existing) = packages.get_mut(&package_name) {
-                        existing.version = version;
-                        existing.install_mode = self.detect_install_mode(cellar);
-                    } else {
-                        packages.insert(
-                            package_name.clone(),
-                            InstalledPackage {
-                                name: package_name,
-                                version,
-                                platform: detect_platform(),
-                                install_date: 0,
-                                install_mode: self.detect_install_mode(cellar),
-                                from_source: false,
-                                bottle_rebuild: 0,
-                                bottle_sha256: None,
-                                pinned: false,
-                            },
-                        );
-                    }
-                }
+pub async fn keg_versions(rack: &Path) -> Result<Vec<String>> {
+    let mut versions = Vec::new();
+    let mut entries = fs::read_dir(rack).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.file_type().await?.is_dir() {
+            if let Ok(name) = entry.file_name().into_string() {
+                versions.push(name);
             }
         }
-
-        Ok(())
     }
+    sort_versions(&mut versions);
+    Ok(versions)
+}
+
+async fn active_keg(cellar: &Path, name: &str) -> Result<Option<String>> {
+    let rack = cellar.join(name);
+    let mut versions = keg_versions(&rack).await?;
+    if versions.len() <= 1 {
+        return Ok(versions.pop());
+    }
+
+    // Wax publishes opt even for keg-only installs. Homebrew may also record
+    // a linked keg. Neither link may select a directory outside this rack.
+    let prefix = cellar.parent().unwrap_or(cellar);
+    let rack = fs::canonicalize(rack).await?;
+    for dir in ["opt", "var/homebrew/linked"] {
+        let link = prefix.join(dir).join(name);
+        if !link.is_symlink() {
+            continue;
+        }
+        let Ok(target) = fs::canonicalize(link).await else {
+            continue;
+        };
+        if let Some(version) = versions.iter().find(|v| rack.join(v) == target) {
+            return Ok(Some(version.clone()));
+        }
+    }
+    Ok(versions.pop())
 }
 
 #[instrument(skip(cellar_path))]
@@ -710,24 +691,19 @@ pub async fn remove_symlinks(
 
     #[cfg(unix)]
     {
-        let opt_link = prefix.join("opt").join(formula_name);
-        if let Ok(metadata) = fs::symlink_metadata(&opt_link).await {
-            if metadata.is_symlink() {
-                if let Ok(link_target) = fs::read_link(&opt_link).await {
-                    let resolved = if link_target.is_absolute() {
-                        normalize_path(&link_target)
-                    } else {
-                        normalize_path(&opt_link.parent().unwrap().join(&link_target))
-                    };
-                    if resolved.starts_with(&formula_path) {
-                        if !dry_run {
-                            fs::remove_file(&opt_link)
-                                .await
-                                .or_else(|_| sudo::sudo_remove(&opt_link).map(|_| ()))?;
-                        }
-                        removed_links.push(opt_link);
-                    }
+        for dir in ["var/homebrew/linked", "opt"] {
+            let link = prefix.join(dir).join(formula_name);
+            if link.is_symlink()
+                && fs::canonicalize(&link)
+                    .await
+                    .is_ok_and(|target| target == formula_path)
+            {
+                if !dry_run {
+                    fs::remove_file(&link)
+                        .await
+                        .or_else(|_| sudo::sudo_remove(&link).map(|_| ()))?;
                 }
+                removed_links.push(link);
             }
         }
     }
@@ -796,7 +772,11 @@ fn unlink_directory_recursive<'a>(
                         } else {
                             normalize_path(&target_path.parent().unwrap().join(&link_target))
                         };
-                        if resolved.starts_with(formula_path) {
+                        if resolved.starts_with(formula_path)
+                            || fs::canonicalize(&target_path)
+                                .await
+                                .is_ok_and(|path| path.starts_with(formula_path))
+                        {
                             if !dry_run {
                                 fs::remove_file(&target_path)
                                     .await
@@ -896,6 +876,39 @@ mod tests {
             fs::create_dir_all(p.parent().unwrap()).await.unwrap();
             fs::write(&p, b"x").await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn active_keg_requires_a_direct_version_in_the_same_rack() {
+        use std::os::unix::fs::symlink;
+        let prefix = tempfile::tempdir().unwrap();
+        let cellar = prefix.path().join("Cellar");
+        for version in ["2.52.0_2", "2.52.0_1", "2.51.0"] {
+            write_formula_files(&cellar, "a", version, &["bin/a"]).await;
+        }
+        write_formula_files(&cellar, "b", "2.51.0", &["bin/b"]).await;
+        let opt = prefix.path().join("opt/a");
+        fs::create_dir_all(opt.parent().unwrap()).await.unwrap();
+        for (target, expected) in [
+            ("a/2.52.0_1", "2.52.0_1"),
+            ("b/2.51.0", "2.52.0_2"),
+            ("a/2.51.0/bin", "2.52.0_2"),
+            ("a/1.0", "2.52.0_2"),
+        ] {
+            symlink(cellar.join(target), &opt).unwrap();
+            assert_eq!(
+                super::active_keg(&cellar, "a").await.unwrap().as_deref(),
+                Some(expected)
+            );
+            fs::remove_file(&opt).await.unwrap();
+        }
+        let linked = prefix.path().join("var/homebrew/linked/a");
+        fs::create_dir_all(linked.parent().unwrap()).await.unwrap();
+        symlink(cellar.join("a/2.51.0"), linked).unwrap();
+        assert_eq!(
+            super::active_keg(&cellar, "a").await.unwrap().as_deref(),
+            Some("2.51.0")
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
