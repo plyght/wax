@@ -250,8 +250,11 @@ mod unix {
     }
 
     fn save(record: &Record) -> Result<()> {
-        let root = root(&record.id)?;
-        let mut file = tempfile::NamedTempFile::new_in(&root)?;
+        save_in(record, &root(&record.id)?)
+    }
+
+    fn save_in(record: &Record, root: &Path) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(root)?;
         file.write_all(&serde_json::to_vec_pretty(record)?)?;
         file.as_file().sync_all()?;
         file.persist(root.join("record.json"))
@@ -360,6 +363,12 @@ mod unix {
         }
         for name in record.source.bins.keys() {
             let path = bin()?.join(name);
+            if allow_missing
+                && fs::symlink_metadata(&path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
             validate_entrypoint(&path)?;
             let expected = Tree::from([(
                 PathBuf::new(),
@@ -418,12 +427,14 @@ mod unix {
                 return Err(conflict("Tool current pointer is not a symlink"));
             }
         }
-        let temporary = root.join("next");
+        let stage = tempfile::tempdir_in(&root)?;
+        let temporary = stage.path().join("next");
         symlink(&generation.path, &temporary)?;
         fs::rename(temporary, &current)?;
         for name in record.source.bins.keys() {
             let path = bin()?.join(name);
             if fs::symlink_metadata(&path).is_err() {
+                validate_entrypoint(&path)?;
                 symlink(target(&record.id, name)?, path)?;
             }
         }
@@ -431,8 +442,8 @@ mod unix {
         Ok(())
     }
 
-    fn new_generation(id: &str) -> Result<tempfile::TempDir> {
-        let versions = root(id)?.join("versions");
+    fn new_generation(root: &Path) -> Result<tempfile::TempDir> {
+        let versions = root.join("versions");
         fs::create_dir_all(&versions)?;
         Ok(tempfile::Builder::new()
             .prefix("generation-")
@@ -622,7 +633,7 @@ mod unix {
                 "Native manager did not release the complete package bin set",
             ));
         }
-        let post = root(&record.id)?.join("post");
+        let post = sandbox.with_file_name("post");
         fs::create_dir(&post)?;
         for (i, item) in record.originals.iter_mut().enumerate() {
             let path = rebase(&item.path)?;
@@ -634,6 +645,19 @@ mod unix {
                 }
             }
             item.after = Some(snapshot);
+        }
+        Ok(())
+    }
+
+    fn check_destinations(package: &Package, directory: &Path) -> Result<()> {
+        for name in package.bins.keys() {
+            let path = directory.join(name);
+            validate_entrypoint(&path)?;
+            match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => return Err(conflict(format!("Wax bin already contains {name}"))),
+            }
         }
         Ok(())
     }
@@ -656,10 +680,9 @@ mod unix {
             generations: Vec::new(),
         };
         // Preflight conflicts without making even the bin or registry directories for dry-run.
-        for name in record.source.bins.keys() {
-            if fs::symlink_metadata(bin()?.join(name)).is_ok() {
-                return Err(conflict(format!("Wax bin already contains {name}")));
-            }
+        let directory = bin()?;
+        if directory.try_exists()? {
+            check_destinations(&record.source, &directory)?;
         }
         if root(&id)?.exists() {
             return Err(conflict(
@@ -671,7 +694,7 @@ mod unix {
             return Ok(());
         }
         let _lock = lock()?;
-        fs::create_dir_all(bin()?)?;
+        fs::create_dir_all(&directory)?;
         // Re-read the source under the Wax lifecycle lock; foreign managers must not run concurrently.
         let refreshed = tool_sources::discover(manager, source_root, entry)?;
         if serde_json::to_vec(&refreshed)? != serde_json::to_vec(&record.source)? {
@@ -679,10 +702,13 @@ mod unix {
                 "Source identity changed during migration planning",
             ));
         }
-        fs::create_dir_all(registry()?)?;
-        fs::create_dir(root(&id)?)?;
-        let preparation = (|| -> Result<()> {
-            let original_root = root(&id)?.join("original");
+        let registry = registry()?;
+        fs::create_dir_all(&registry)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".prepare-")
+            .tempdir_in(&registry)?;
+        {
+            let original_root = stage.path().join("original");
             fs::create_dir(&original_root)?;
             let mut paths = record.source.payloads.clone();
             paths.extend(record.source.bins.values().cloned());
@@ -704,28 +730,33 @@ mod unix {
                     after: None,
                 });
             }
-            let generation = new_generation(&id)?;
+            let generation = new_generation(stage.path())?;
             tool_sources::import(&record.source, generation.path())?;
             let mut imported = verify_generation(generation.path(), &record.source)?;
-            imported.path = generation.keep();
+            imported.path = root(&id)?.join(
+                generation
+                    .keep()
+                    .strip_prefix(stage.path())
+                    .map_err(|_| conflict("Generation outside staging root"))?,
+            );
             record.generations.push(imported);
             let removal = tempfile::Builder::new()
                 .prefix("manager-plan-")
-                .tempdir_in(root(&id)?)?;
+                .tempdir_in(stage.path())?;
             prepare_removal(&mut record, removal.path())?;
-            save(&record)?;
+            save_in(&record, stage.path())?;
             for item in &record.originals {
                 if tree(&item.path)? != item.before {
-                    return Err(conflict("Source changed before ownership transfer; preserved snapshots are available"));
+                    return Err(conflict("Source changed before ownership transfer"));
                 }
             }
-            Ok(())
-        })();
-        if let Err(error) = preparation {
-            // No source mutations occur during preparation; remove only our newly created staging tree.
-            delete(&root(&id)?)?;
-            return Err(error);
         }
+        // Validate publication while the original manager still owns every artifact.
+        check_destinations(&record.source, &directory)?;
+        tempfile::tempdir_in(directory)?.close()?;
+        move_without_overwrite(stage.path(), &root(&id)?)?;
+        let _ = stage.keep();
+        File::open(registry)?.sync_all()?;
         record.state = State::Conflict;
         save(&record)?;
         for (i, item) in record.originals.iter().enumerate() {
@@ -776,7 +807,7 @@ mod unix {
             println!("Would upgrade {id} from {} to {version}", record.version);
             return Ok(());
         }
-        let generation = new_generation(id)?;
+        let generation = new_generation(&root(id)?)?;
         let installed = tool_sources::install(
             record.source.manager,
             &record.source.name,
@@ -829,7 +860,7 @@ mod unix {
         Ok(())
     }
 
-    fn clean_generations(record: &Record) -> Result<()> {
+    fn check_generations(record: &Record) -> Result<()> {
         for generation in &record.generations {
             let actual = tree(&generation.path)?;
             if !actual.is_empty() && actual != generation.files {
@@ -837,9 +868,34 @@ mod unix {
                     "Owned tool payload changed; preserving it instead of deleting",
                 ));
             }
+            let parked = tree(&generation.path.with_extension("disposing"))?;
+            if !parked.is_empty()
+                && (!matches!(record.state, State::Removing | State::Restoring)
+                    || !actual.is_empty()
+                    || parked
+                        .iter()
+                        .any(|(path, entry)| generation.files.get(path) != Some(entry)))
+            {
+                return Err(conflict(
+                    "Unexpected files in tool disposal; refusing cleanup",
+                ));
+            }
         }
+        Ok(())
+    }
+
+    fn clean_generations(record: &Record) -> Result<()> {
+        check_generations(record)?;
         for generation in &record.generations {
-            delete(&generation.path)?;
+            // Only the parked tree may be partially deleted on a retry.
+            let parked = generation.path.with_extension("disposing");
+            if generation.path.try_exists()? {
+                move_without_overwrite(&generation.path, &parked)?;
+                if tree(&parked)? != generation.files {
+                    return Err(conflict("Tool payload changed during cleanup"));
+                }
+            }
+            delete(&parked)?;
         }
         Ok(())
     }
@@ -856,12 +912,7 @@ mod unix {
             ));
         }
         check_links(&record, true)?;
-        for generation in &record.generations {
-            let actual = tree(&generation.path)?;
-            if !actual.is_empty() && actual != generation.files {
-                return Err(conflict("Tool payload changed; refusing removal"));
-            }
-        }
+        check_generations(&record)?;
         if dry_run {
             println!("Would remove {id}; its original-manager rollback snapshot will remain");
             return Ok(());
@@ -884,6 +935,7 @@ mod unix {
             return Ok(());
         }
         check_links(&record, true)?;
+        check_generations(&record)?;
         let own_root = root(id)?;
         for (i, item) in record.originals.iter().enumerate() {
             if !item.before.is_empty()
@@ -928,7 +980,6 @@ mod unix {
             )?;
         }
         deactivate(&record)?;
-        // Payload changes do not justify deleting user data; source restore already succeeded.
         clean_generations(&record)?;
         record.state = State::Restored;
         save(&record)?;
@@ -964,7 +1015,11 @@ mod unix {
                 let root = registry()?;
                 if root.exists() {
                     for item in fs::read_dir(root)? {
-                        let path = item?.path().join("record.json");
+                        let item = item?;
+                        if item.file_name().to_string_lossy().starts_with(".prepare-") {
+                            continue;
+                        }
+                        let path = item.path().join("record.json");
                         if path.is_file() {
                             let value: serde_json::Value =
                                 serde_json::from_slice(&fs::read(path)?)?;

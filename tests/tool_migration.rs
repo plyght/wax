@@ -413,6 +413,86 @@ fn cargo_receipt_conflicts_and_source_drift_preserve_existing_ownership() {
 }
 
 #[test]
+fn cargo_migration_checks_publication_before_releasing_source() {
+    use std::os::unix::fs::symlink;
+    let h = Home::new();
+    cargo_install(&h, &crate_fixture(&h, TOOL, "1.2.3"));
+    let receipt = h.root.join("manager/.crates2.json");
+    let before = fs::read(&receipt).unwrap();
+    let bin = h.root.join(".local/wax/bin");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    symlink(h.root.join("cache"), &bin).unwrap();
+    assert!(!h.migrate("cargo", true).status.success());
+    assert!(!h.migrate("cargo", false).status.success());
+    assert_eq!(fs::read(&receipt).unwrap(), before);
+    run_bin(&h, &h.bin(TOOL), &format!("{TOOL}@1.2.3"));
+
+    fs::remove_file(&bin).unwrap();
+    success(&h.migrate("cargo", false));
+    fs::remove_file(h.owned_bin()).unwrap();
+    fs::remove_dir(bin).unwrap();
+    success(&h.wax(&["tools", "restore", &format!("cargo/{TOOL}")]));
+    assert_eq!(fs::read(receipt).unwrap(), before);
+}
+
+#[test]
+fn cargo_cleanup_resumes_only_verified_disposals() {
+    for (action, state) in [("remove", "removing"), ("restore", "restoring")] {
+        let h = Home::new();
+        cargo_install(&h, &crate_fixture(&h, TOOL, "1.2.3"));
+        success(&h.migrate("cargo", false));
+        let id = format!("cargo/{TOOL}");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(h.record()).unwrap()).unwrap();
+        let generation = PathBuf::from(record["generations"][0]["path"].as_str().unwrap());
+        let disposal = generation.with_extension("disposing");
+        record["state"] = state.into();
+        fs::write(h.record(), serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::remove_file(h.owned_bin()).unwrap();
+        fs::remove_file(h.record().with_file_name("current")).unwrap();
+        fs::remove_file(generation.join("bin").join(TOOL)).unwrap();
+        assert!(!h.wax(&["tools", action, &id]).status.success());
+        fs::rename(&generation, &disposal).unwrap();
+        let extra = disposal.join("unexpected");
+        fs::write(&extra, "user data").unwrap();
+        assert!(!h.wax(&["tools", action, &id]).status.success());
+        assert_eq!(fs::read(&extra).unwrap(), b"user data");
+        fs::remove_file(extra).unwrap();
+        success(&h.wax(&["tools", action, &id]));
+        assert!(!disposal.exists());
+        if action == "restore" {
+            run_bin(&h, &h.bin(TOOL), &format!("{TOOL}@1.2.3"));
+        }
+    }
+}
+
+#[test]
+fn cargo_abandoned_preparation_and_selection_do_not_block_retries() {
+    let h = Home::new();
+    cargo_install(&h, &crate_fixture(&h, TOOL, "1.2.3"));
+    let abandoned = h.root.join(".wax/tools/.prepare-interrupted");
+    fs::create_dir_all(&abandoned).unwrap();
+    success(&h.migrate("cargo", false));
+    let record = h.record().parent().unwrap().to_path_buf();
+    fs::write(abandoned.join("record.json"), "{}").unwrap();
+    success(&h.wax(&["tools", "list"]));
+    let selected = fs::read_link(record.join("current")).unwrap();
+    std::os::unix::fs::symlink(&selected, record.join("next")).unwrap();
+    let update = crate_fixture(&h, TOOL, "2.3.4");
+    success(&h.wax(&[
+        "tools",
+        "upgrade",
+        &format!("cargo/{TOOL}"),
+        "--version",
+        "2.3.4",
+        "--artifact",
+        update.to_str().unwrap(),
+    ]));
+    run_bin(&h, &h.owned_bin(), &format!("{TOOL}@2.3.4"));
+    assert_eq!(fs::read_link(record.join("next")).unwrap(), selected);
+}
+
+#[test]
 fn cargo_migration_preserves_conflicts_and_recovers_interrupted_receipt_restore() {
     use std::os::unix::fs::symlink;
     let h = Home::new();
