@@ -9,11 +9,11 @@ use std::sync::OnceLock;
 
 #[cfg(target_os = "windows")]
 use crate::bottle::BottleDownloader;
-#[cfg(target_os = "windows")]
+#[cfg(any(windows, test))]
 use crate::package_spec::Ecosystem;
-#[cfg(target_os = "windows")]
+#[cfg(any(windows, test))]
 use crate::scoop;
-#[cfg(target_os = "windows")]
+#[cfg(any(windows, test))]
 use crate::windows_state::{self, WindowsPackageManifest};
 #[cfg(target_os = "windows")]
 use indicatif::{ProgressBar, ProgressStyle};
@@ -95,19 +95,25 @@ pub async fn install_portable_tools(id: &str) -> Result<()> {
     let nupkg_path = tmp.path().join("pkg.nupkg");
 
     download_nupkg(id, &nupkg_url, &nupkg_path).await?;
-
-    let extract_root = tmp.path().join("nupkg");
-    std::fs::create_dir_all(&extract_root)?;
-    scoop::extract_zip_file(&nupkg_path, &extract_root)?;
-
-    let (tools_dir, exes) = get_tools_and_exes(&extract_root)?;
-
-    stage_and_link_tools(id, nupkg_url, &tools_dir, &exes)?;
-
-    Ok(())
+    install_downloaded(id, nupkg_url, &nupkg_path, tmp.path())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(windows, test))]
+pub(crate) fn install_downloaded(
+    id: &str,
+    nupkg_url: String,
+    nupkg_path: &Path,
+    tmp: &Path,
+) -> Result<()> {
+    let extract_root = tmp.join("nupkg");
+    std::fs::create_dir_all(&extract_root)?;
+    scoop::extract_zip_file(nupkg_path, &extract_root)?;
+
+    let (tools_dir, exes) = get_tools_and_exes(&extract_root)?;
+    stage_and_link_tools(id, nupkg_url, &tools_dir, &exes)
+}
+
+#[cfg(any(windows, test))]
 fn stage_and_link_tools(
     id: &str,
     nupkg_url: String,
@@ -116,14 +122,6 @@ fn stage_and_link_tools(
 ) -> Result<()> {
     let bin_dir = windows_state::wax_bin_dir()?;
     std::fs::create_dir_all(&bin_dir)?;
-
-    let staging = windows_state::wax_windows_root()?
-        .join("choco-apps")
-        .join(id);
-    if staging.exists() {
-        let _ = std::fs::remove_dir_all(&staging);
-    }
-    crate::ui::copy_dir_all(tools_dir, &staging)?;
 
     let mut copy_actions = Vec::new();
     for src in exes {
@@ -135,6 +133,14 @@ fn stage_and_link_tools(
     }
     let bin_links: Vec<PathBuf> = copy_actions.iter().map(|(_, dest)| dest.clone()).collect();
     windows_state::validate_bin_links_available(Ecosystem::Chocolatey, id, &bin_links)?;
+
+    let staging = windows_state::wax_windows_root()?
+        .join("choco-apps")
+        .join(id);
+    if staging.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    crate::ui::copy_dir_all(tools_dir, &staging)?;
 
     for (src, dest) in copy_actions {
         if dest.exists() {

@@ -34,6 +34,22 @@ Wax uses Cargo unit and integration tests:
 cargo test
 ```
 
+#### Windows portable package lifecycle
+
+`cargo test --locked --bin wax windows_lifecycle` runs as part of the normal CI
+test matrix. It builds a tiny executable with `rustc`, packages it in local Scoop
+and winget ZIPs and a Chocolatey `.nupkg`, and runs Wax's post-download installers
+in a child process with a temporary home and cache. It checks staged files, bin
+copies, manifests, dry runs, removal, and preservation after checksum failures,
+a conflicting binary, and a script-only package.
+
+On Windows the test also executes each installed fixture by absolute path and
+checks the `list` and `uninstall` command handlers. Other hosts exercise manifest
+listing and removal directly. The test skips catalog lookup, HTTP downloads,
+CLI argument parsing and native installers. It never runs package scripts or
+changes PATH. Scoop and winget check SHA-256; the Chocolatey backend checks the
+archive layout, not a package digest.
+
 ### Running the Binary
 
 ```bash
