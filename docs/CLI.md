@@ -417,7 +417,8 @@ wax up <name> [OPTIONS]         # Shorthand
 **Options:**
 
 `--dry-run`
-Show what would be upgraded without making changes.
+Preview package upgrades without upgrading Wax itself. This option cannot be
+combined with `--self` or `--system`.
 
 `--vulnerable`
 Only upgrade formulae whose available version fixes an open security advisory (see [`vulns`](#vulns)). Each candidate's new version is checked against the same advisories first, so an upgrade that would leave every finding open is reported instead of run. Pinned formulae are reported with the `wax unpin` command that would let them upgrade. Advisories are always revalidated first. After upgrading, wax rescans and exits `1` if any advisories remain open.

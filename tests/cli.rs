@@ -975,8 +975,10 @@ fn upgrade_and_outdated_help_mention_vulnerable() {
 }
 
 #[test]
-fn severity_requires_vulnerable_and_vulnerable_rejects_self() {
+fn incompatible_upgrade_and_outdated_flags_are_usage_errors() {
     for args in [
+        &["upgrade", "--dry-run", "--self"][..],
+        &["upgrade", "--dry-run", "--system"][..],
         &["upgrade", "--severity", "high"][..],
         &["outdated", "--severity", "high"][..],
         &["upgrade", "--vulnerable", "--self"][..],

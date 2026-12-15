@@ -310,7 +310,7 @@ enum Commands {
         clean: bool,
         #[arg(long, help = "After nightly self-update, keep Cargo git cache")]
         no_clean: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["upgrade_self", "system"])]
         dry_run: bool,
         #[arg(long, help = "Show the upgrade plan and ask before making changes")]
         ask: bool,
@@ -711,10 +711,7 @@ async fn execute_upgrade(
         handle_system_upgrade().await?;
     }
 
-    // Only check for wax self-update after a full upgrade run.
-    // For explicit package upgrades (e.g. `wax up codex`), skip this
-    // to avoid unrelated self-update output in command results.
-    if !explicit_packages_requested {
+    if !explicit_packages_requested && !dry_run {
         commands::self_update::self_update(commands::self_update::Channel::Stable, false, None)
             .await?;
     }
