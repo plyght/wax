@@ -198,7 +198,12 @@ fn node_fixture(h: &Home, name: &str, version: &str, extra: &str) -> PathBuf {
 
 fn node_install(h: &Home, manager: &str, artifact: &Path) {
     let mut cmd = h.command(manager);
-    if manager == "npm" {
+    if manager == "yarn" {
+        cmd.args(["global", "add", "--offline", "--ignore-scripts", "--prefix"])
+            .arg(h.root.join("manager"))
+            .arg("--global-folder")
+            .arg(h.root.join("manager/global"));
+    } else if manager == "npm" {
         cmd.args([
             "install",
             "--global",
@@ -236,6 +241,14 @@ fn exercise_lifecycle(h: &Home, manager: &str, update: &Path) {
                 (path.clone(), fs::read(path).unwrap())
             })
             .collect::<Vec<_>>()
+    } else if manager == "yarn" {
+        ["package.json", "yarn.lock", "node_modules/.yarn-integrity"]
+            .iter()
+            .map(|p| {
+                let path = h.root.join("manager/global").join(p);
+                (path.clone(), fs::read(path).unwrap())
+            })
+            .collect()
     } else if manager == "bun" {
         ["package.json", "bun.lock"]
             .iter()
@@ -370,6 +383,22 @@ fn npm_global_package_transfers_lifecycle_without_touching_unrelated_install() {
     node_install(&h, "npm", &node_fixture(&h, NEIGHBOR, "4.5.6", ""));
     let next = node_fixture(&h, TOOL, "2.3.4", "");
     exercise_lifecycle(&h, "npm", &next);
+}
+
+#[test]
+#[ignore = "requires standalone Yarn Classic and Node"]
+fn yarn_classic_checks_lock_and_preserves_unrelated_packages() {
+    let h = Home::new();
+    node_install(&h, "yarn", &node_fixture(&h, NEIGHBOR, "4.5.6", ""));
+    node_install(&h, "yarn", &node_fixture(&h, TOOL, "1.2.3", ""));
+    let lock = h.root.join("manager/global/yarn.lock");
+    let original = fs::read_to_string(&lock).unwrap();
+    fs::write(&lock, original.replace("1.2.3", "9.9.9")).unwrap();
+    assert!(!h.migrate("yarn", false).status.success());
+    run_bin(&h, &h.bin(TOOL), &format!("{TOOL}@1.2.3"));
+    fs::write(lock, original).unwrap();
+    let next = node_fixture(&h, TOOL, "2.3.4", "");
+    exercise_lifecycle(&h, "yarn", &next);
 }
 
 #[test]

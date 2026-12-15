@@ -204,17 +204,17 @@ Restore the preserved entrypoint, or remove the Wax selection if the entrypoint 
 
 ### tools
 
-Transfer management of a supported, already-installed Cargo, npm, or Bun package to Wax. Unlike `provenance record` or `provenance replace`, migration removes the selected package from its original manager's installation and updates that manager's receipts. Wax then owns upgrades and removal. The runtime, toolchain, and package-manager backend remain installed.
+Transfer management of a supported, already-installed Cargo, npm, Bun, pnpm 11, or Yarn Classic package to Wax. Unlike `provenance record` or `provenance replace`, migration removes the selected package from its original manager's installation and updates that manager's receipts. Wax then owns upgrades and removal. The runtime, toolchain, and package-manager backend remain installed.
 
 ```bash
-wax tools migrate ENTRY --from cargo|npm|bun --root ABS [--dry-run]
+wax tools migrate ENTRY --from cargo|npm|bun|pnpm|yarn --root ABS [--dry-run]
 wax tools list
 wax tools upgrade ID --version VERSION [--artifact ABS] [--dry-run]
 wax tools remove ID [--dry-run]
 wax tools restore ID [--dry-run]
 ```
 
-`cargo|npm|bun` denotes a choice of one manager. `ID` is the ecosystem-qualified package name, not necessarily the executable name: `cargo/NAME`, `npm/NAME`, or `bun/NAME`. Scoped Node packages use `npm/@SCOPE/NAME` or `bun/@SCOPE/NAME`.
+Choose one manager for `--from`. `ID` is the manager followed by the package name, not necessarily the executable name: `cargo/NAME`, `npm/NAME`, `bun/NAME`, `pnpm/NAME`, or `yarn/NAME`. Keep the scope for scoped Node packages, for example `npm/@SCOPE/NAME`.
 
 **Subcommands:**
 
@@ -233,7 +233,7 @@ Upgrade an active migrated package to an exact SemVer, not a version range or `l
 
 For Cargo, `--artifact` is an existing absolute source directory whose `Cargo.toml` declares the requested package name and version. Wax runs `cargo install --path` with `--offline --locked`, so dependencies must already be available locally. Without an artifact, Cargo installs the exact version from crates.io with `--locked`, even if the original installation came from a path.
 
-For npm or Bun, `--artifact` is an absolute local `.tgz` containing `package/package.json` with the requested name and version. Archive entries must be regular files or directories under `package`, without traversal, links, or native addons. Without an artifact, Wax passes `NAME@VERSION` to the backend. npm uses offline mode and a fresh private cache, so registry-only upgrades generally cannot resolve packages: a local `.tgz` is required in practice. Bun can resolve a registry package with its backend. Node lifecycle scripts are disabled.
+For Node tools, `--artifact` is an absolute local `.tgz` containing `package/package.json` with the requested name and version. Archive entries must be regular files or directories under `package`, without traversal, links, or native addons. Without an artifact, Wax passes `NAME@VERSION` to the backend. npm, pnpm and Yarn run offline in isolation, so supply a local `.tgz` and make sure any dependencies are available offline. Bun can resolve a registry package with its backend. Node lifecycle scripts are disabled.
 
 `upgrade --dry-run` checks the active record and Wax links and prints the requested version change. It does not install, validate the artifact, or check backend resolution.
 
@@ -247,12 +247,14 @@ Restore the original package artifacts and manager receipts from their verified 
 - Cargo: packages claimed unambiguously by `.crates2.json`, `.crates.toml`, or both. When both receipts exist, they must agree. Only crates.io registry receipts and absolute `path+file://` sources are accepted, not Git or alternate registries. All claimed binaries must be safe regular executable files.
 - npm: global packages under `ROOT/lib/node_modules`, corroborated by `npm ls --global --depth=0 --json`.
 - Bun: global packages under `ROOT/install/global/node_modules`, corroborated by the global `package.json` and text `bun.lock`. A binary lock alone is insufficient. Local tarball references also require a matching artifact manifest and SHA512 lock integrity.
-- Node packages may be scoped or unscoped, with a string or object `bin` mapping. Every mapped global executable must have a matching symlink in `ROOT/bin`. Symlinked package directories, escaping links, incomplete bin sets, and extra unreceipted outer bin links are refused.
-- Node support is restricted to dependency-free packages. Any declaration of `dependencies`, `optionalDependencies`, `peerDependencies`, `bundledDependencies`, `bundleDependencies`, or `workspaces` is refused, even if empty. Nested `node_modules`, `.node` addons, `binding.gyp`, and a `gypfile` value other than `false` are unsupported.
+- pnpm 11: use `PNPM_HOME` as `ROOT`. Wax accepts isolated single-package groups under `global/v11` with matching pnpm launchers and no dependencies. Instead of running a native removal, Wax retires the verified group, hash link and launchers. The shared store stays in place. Restore requires the original store package to remain unchanged. Keep the original archive for local tarball installs.
+- Yarn Classic: use `--prefix ROOT --global-folder ROOT/global`. Wax requires matching global manifest, integrity and single-selector lock entries. Rewritten relative tarball selectors and separate prefix/global roots are unsupported.
+- Node packages may be scoped or unscoped, with a string or object `bin` mapping. Every mapped executable must have a matching symlink (pnpm: launcher) in `ROOT/bin`.
+- Wax copies verified nested JavaScript dependencies and unshared Bun dependencies hoisted into the global modules directory. It accepts exact versions, full caret and tilde ranges, and absolute `file:` tarballs. It refuses shared or ambiguous ownership, dependency bins, optional, peer or bundled dependencies, workspaces, `.node` addons and native builds.
 - Node manifests with any of these hooks are refused: `preinstall`, `install`, `postinstall`, `preprepare`, `prepare`, `postprepare`, `preuninstall`, `uninstall`, `postuninstall`, or `prepublish`. Native builds are unsupported. Runtime and package-manager names are refused as packages or bin names.
 
 **Safety and limits:**
-- All `tools` commands require macOS or Linux. pnpm, Yarn, Windows layouts, and runtime or toolchain migration are unsupported.
+- All `tools` commands require macOS or Linux. Windows layouts and runtime or toolchain migration are unsupported.
 - Do not run foreign package managers concurrently with migration, upgrade, removal, or restoration. Wax's lifecycle lock coordinates Wax operations, not external managers. Snapshots and identity checks are not an atomic transaction with another manager or protection from a hostile process under the same user.
 - State, snapshots, and generations live separately under `~/.wax/tools`, not in the formula installation state. Existing Wax bin entries and an existing migration record block a new migration. A restored record is retained, so restore does not by itself enable remigration of the same ID.
 - Wax retains the runtime and manager backend rather than replacing them. Later upgrades still require a safe ecosystem backend on PATH. Imported Node scripts still require their runtime.
@@ -381,7 +383,7 @@ wax rm jq --dry-run
 wax uninstall --cask iterm2
 ```
 
-For migrated tools, `wax uninstall ID [--dry-run]` routes qualified `cargo/`, `npm/`, and `bun/` IDs to `wax tools remove`. It retains the original-manager rollback snapshot and does not prompt for formula confirmation. Migrated tools cannot be mixed with formulae or casks, `--cask`, or `--all` in the same removal request.
+For migrated tools, `wax uninstall ID [--dry-run]` routes qualified `cargo/`, `npm/`, `bun/`, `pnpm/`, and `yarn/` IDs to `wax tools remove`. It retains the original-manager rollback snapshot and does not prompt for formula confirmation. Migrated tools cannot be mixed with formulae or casks, `--cask`, or `--all` in the same removal request.
 
 **Behavior:**
 1. Checks if package is installed
@@ -442,7 +444,7 @@ wax upgrade --vulnerable --severity high -y # e.g. in CI or a scheduled job
 
 `wax outdated --vulnerable [--severity <level>]` prints the same plan without upgrading.
 
-For migrated tools, `wax upgrade ID@VERSION [--dry-run]` requires an exact version and routes qualified `cargo/`, `npm/`, and `bun/` IDs to the tools lifecycle. It does not select a latest version. Use `wax tools upgrade ID --version VERSION --artifact ABS` for local artifacts, particularly npm tarballs. Migrated tools cannot be mixed with formulae, system packages, or `--system`, `--user`, `--global`, `--vulnerable`, or `--ask` in the same upgrade request.
+For migrated tools, `wax upgrade ID@VERSION [--dry-run]` requires an exact version and routes qualified `cargo/`, `npm/`, `bun/`, `pnpm/`, and `yarn/` IDs to the tools lifecycle. It does not select a latest version. Use `wax tools upgrade ID --version VERSION --artifact ABS` for local artifacts. Migrated tools cannot be mixed with formulae, system packages, or `--system`, `--user`, `--global`, `--vulnerable`, or `--ask` in the same upgrade request.
 
 **Behavior:**
 1. Checks installed version
