@@ -2054,8 +2054,9 @@ pub async fn install_extracted_bottle(
         .ok()
         .and_then(|formulae| {
             formulae
-                .into_iter()
+                .iter()
                 .find(|f| f.name == name || f.full_name == name)
+                .cloned()
         });
     if cached_formula.as_ref().and_then(|f| f.keg_only) == Some(true) {
         step!("linking opt (keg-only)...");

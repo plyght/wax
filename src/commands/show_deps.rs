@@ -5,12 +5,17 @@ use console::style;
 use std::collections::{HashMap, HashSet};
 
 pub async fn deps(cache: &Cache, formula: &str, tree: bool, installed: bool) -> Result<()> {
+    let catalog = crate::ui::Stage::new("deps.catalog");
     let formulae = cache.load_all_formulae().await?;
+    drop(catalog);
+    let build = crate::ui::Stage::new("deps.map");
     let formula_index: HashMap<_, _> = formulae
         .iter()
         .map(|f| (f.name.as_str(), f))
         .chain(formulae.iter().map(|f| (f.full_name.as_str(), f)))
         .collect();
+    drop(build);
+    let _lookup = crate::ui::Stage::new("deps.lookup_and_output");
 
     let target = formula_index
         .get(formula)

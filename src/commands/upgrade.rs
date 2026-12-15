@@ -183,7 +183,7 @@ async fn refresh_taps(
             }
         }
         if !formulae.is_empty() {
-            for f in cache.load_all_formulae().await? {
+            for f in cache.load_all_formulae().await?.iter() {
                 if formulae.remove(f.name.as_str()) {
                     if let Some((tap, _)) = f.full_name.rsplit_once('/') {
                         selected.insert(tap.to_owned());

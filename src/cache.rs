@@ -178,6 +178,7 @@ impl Cache {
     }
 
     pub async fn ensure_fresh(&self) -> Result<()> {
+        let _stage = crate::ui::Stage::new("cache.freshness");
         if !self.is_initialized() {
             self.auto_init().await?;
             return Ok(());
@@ -325,7 +326,10 @@ impl Cache {
                     .modified()
                     .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
                 if bin_mtime >= json_mtime {
+                    let read = crate::ui::Stage::new("index.binary.read");
                     if let Ok(payload) = fs::read(bin_path).await {
+                        drop(read);
+                        let _decode = crate::ui::Stage::new("index.binary.decode");
                         if let Ok(items) = decode_index::<Vec<T>>(&payload) {
                             return Ok(items);
                         }
@@ -333,16 +337,21 @@ impl Cache {
                 }
             }
         }
+        let read = crate::ui::Stage::new("index.json.read");
         let json = fs::read_to_string(json_path).await?;
+        drop(read);
+        let _decode = crate::ui::Stage::new("index.json.decode");
         Ok(serde_json::from_str(&json)?)
     }
 
     pub async fn load_formulae(&self) -> Result<Vec<Formula>> {
+        let _stage = crate::ui::Stage::new("index.formulae");
         self.load_index(&self.formulae_path(), &self.formulae_bin_path())
             .await
     }
 
     pub async fn load_casks(&self) -> Result<Vec<Cask>> {
+        let _stage = crate::ui::Stage::new("index.casks");
         self.load_index(&self.casks_path(), &self.casks_bin_path())
             .await
     }
@@ -473,6 +482,7 @@ impl Cache {
     }
 
     async fn load_tap_indexes(&self, manager: &TapManager) -> Result<Vec<(Tap, Option<TapIndex>)>> {
+        let _stage = crate::ui::Stage::new("taps.indexes");
         let mut taps = manager.list_taps();
         taps.sort_by(|a, b| a.full_name.cmp(&b.full_name));
         let mut indexes = Vec::with_capacity(taps.len());
@@ -704,7 +714,7 @@ impl Cache {
         self.fetch_cask_details_from_index(&casks, cask_name).await
     }
 
-    pub async fn load_formulae_and_casks(&self) -> Result<(Vec<Formula>, Vec<Cask>)> {
+    pub async fn load_formulae_and_casks(&self) -> Result<(Arc<Vec<Formula>>, Vec<Cask>)> {
         let mut manager = TapManager::new()?;
         manager.load().await?;
         let mut formulae = self.load_formulae().await?;
@@ -718,7 +728,7 @@ impl Cache {
                 casks.extend(manager.load_casks_from_tap(&tap).await?);
             }
         }
-        Ok((formulae, casks))
+        Ok((Arc::new(formulae), casks))
     }
 
     pub async fn load_all_casks(&self) -> Result<Vec<Cask>> {
@@ -754,20 +764,20 @@ impl Cache {
         Ok(all)
     }
 
-    pub async fn load_all_formulae(&self) -> Result<Vec<Formula>> {
+    pub async fn load_all_formulae(&self) -> Result<Arc<Vec<Formula>>> {
         let mut manager = TapManager::new()?;
         manager.load().await?;
         self.load_all_formulae_with_taps(&manager).await
     }
 
-    async fn load_all_formulae_with_taps(&self, manager: &TapManager) -> Result<Vec<Formula>> {
+    async fn load_all_formulae_with_taps(&self, manager: &TapManager) -> Result<Arc<Vec<Formula>>> {
         let tap_indexes = self.load_tap_indexes(manager).await?;
         let signature = index_signature(self, &self.formulae_path(), &tap_indexes).await?;
         if let Ok(guard) = FORMULAE_INDEX_CACHE.lock() {
             if let Some(cached) = guard.as_ref() {
                 if Some(cached.signature) == signature {
                     debug!("Using in-process formulae index cache");
-                    return Ok((*cached.formulae).clone());
+                    return Ok(Arc::clone(&cached.formulae));
                 }
             }
         }
@@ -778,10 +788,11 @@ impl Cache {
                 None => manager.load_formulae_from_tap(&tap).await?,
             });
         }
+        let all = Arc::new(all);
         if let (Some(signature), Ok(mut guard)) = (signature, FORMULAE_INDEX_CACHE.lock()) {
             *guard = Some(FormulaeIndexCache {
                 signature,
-                formulae: Arc::new(all.clone()),
+                formulae: Arc::clone(&all),
             });
         }
         Ok(all)
@@ -927,6 +938,20 @@ end
                 .versions
                 .stable,
             "1.0"
+        );
+    }
+
+    #[test]
+    fn binary_formula_index_preserves_keg_only_metadata() {
+        let items: Vec<Formula> = serde_json::from_str(r#"[
+            {"name":"example","full_name":"example","homepage":"","versions":{"stable":"1.0","bottle":false},
+             "keg_only":true,"keg_only_reason":{"reason":":versioned_formula","explanation":""},"post_install_defined":true},
+            {"name":"mole","full_name":"mole","homepage":"","versions":{"stable":"1.77.0","bottle":false}}
+        ]"#).unwrap();
+        let decoded: Vec<Formula> = decode_index(&encode_index(&items).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap(),
+            serde_json::to_value(items).unwrap()
         );
     }
 

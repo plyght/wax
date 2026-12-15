@@ -1062,6 +1062,32 @@ fn has_timing_line(stdout: &str) -> bool {
 }
 
 #[test]
+fn profiling_is_opt_in_and_keeps_stdout_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |profile| {
+        let out = wax_with_home(tmp.path())
+            .env("CI", "1")
+            .env("WAX_CACHE_DIR", tmp.path().join("cache"))
+            .env("WAX_PROFILE", profile)
+            .arg("list")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out
+    };
+    let plain = run("0");
+    let traced = run("1");
+    assert_eq!(plain.stdout, traced.stdout);
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("wax-profile"));
+    let stderr = String::from_utf8_lossy(&traced.stderr);
+    for stage in ["setup", "run"] {
+        let prefix = format!("wax-profile\t{stage}\t");
+        let elapsed = stderr.lines().find_map(|line| line.strip_prefix(&prefix));
+        assert!(elapsed.unwrap().parse::<u128>().is_ok(), "{stderr}");
+    }
+}
+
+#[test]
 fn time_to_action_flag_prints_elapsed_footer() {
     let tmp = tempfile::tempdir().unwrap();
     let out = wax_with_home(tmp.path())

@@ -578,9 +578,28 @@ async fn handle_system_upgrade() -> Result<()> {
     }
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(err) = run().await {
+fn main() {
+    use tokio::runtime::Builder;
+
+    let total = ui::Stage::new("run");
+    let setup = ui::Stage::new("setup");
+    let action_timer = Instant::now();
+    let cli = Cli::parse();
+
+    let mut builder = match &cli.command {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Commands::Search { .. } | Commands::Info { .. } | Commands::Deps { .. } => {
+            Builder::new_current_thread()
+        }
+        _ => Builder::new_multi_thread(),
+    };
+    let runtime = match builder.enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => print_error_and_exit(err.into()),
+    };
+    let result = runtime.block_on(run(cli, setup, action_timer));
+    drop(total);
+    if let Err(err) = result {
         print_error_and_exit(err);
     }
 }
@@ -1039,10 +1058,7 @@ async fn execute_command(command: Commands, cache: &Cache, yes: bool) -> Result<
     }
 }
 
-async fn run() -> Result<()> {
-    let action_timer = Instant::now();
-    let cli = Cli::parse();
-
+async fn run(cli: Cli, setup: ui::Stage, action_timer: Instant) -> Result<()> {
     signal::install_handler();
     init_logging(cli.verbose)?;
 
@@ -1050,6 +1066,7 @@ async fn run() -> Result<()> {
     let command_prints_own_timing = command_prints_timing(&command);
     let cache = Cache::new()?;
     ui::set_timing_enabled(cli.time_to_action);
+    drop(setup);
 
     execute_command(command, &cache, cli.yes).await?;
 

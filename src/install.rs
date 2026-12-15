@@ -289,7 +289,9 @@ impl InstallState {
         Ok(())
     }
 
-    pub async fn load_formulae_from_cache(&self) -> Result<Vec<crate::api::Formula>> {
+    pub async fn load_formulae_from_cache(
+        &self,
+    ) -> Result<std::sync::Arc<Vec<crate::api::Formula>>> {
         let cache = crate::cache::Cache::new()?;
         cache.load_all_formulae().await
     }

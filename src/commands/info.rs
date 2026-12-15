@@ -27,7 +27,10 @@ pub async fn info(cache: &Cache, name: &str, cask: bool) -> Result<()> {
         return info_cask(cache, name, &cache.load_all_casks().await?).await;
     }
 
+    let catalog = crate::ui::Stage::new("info.catalog");
     let formulae = cache.load_all_formulae().await?;
+    drop(catalog);
+    let _lookup = crate::ui::Stage::new("info.lookup_and_output");
     let formula_exists = formulae
         .iter()
         .any(|f| f.name == name || f.full_name == name);

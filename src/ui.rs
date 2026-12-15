@@ -11,6 +11,36 @@ use tracing::debug;
 
 static SHOW_TIMING: AtomicBool = AtomicBool::new(false);
 
+pub struct Stage {
+    name: &'static str,
+    start: Option<std::time::Instant>,
+}
+
+impl Stage {
+    pub fn new(name: &'static str) -> Self {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = ENABLED.get_or_init(|| {
+            std::env::var_os("WAX_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1"))
+        });
+        Self {
+            name,
+            start: enabled.then(std::time::Instant::now),
+        }
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if let Some(start) = self.start {
+            eprintln!(
+                "wax-profile\t{}\t{}",
+                self.name,
+                start.elapsed().as_micros()
+            );
+        }
+    }
+}
+
 pub fn set_timing_enabled(enabled: bool) {
     SHOW_TIMING.store(enabled, Ordering::Relaxed);
 }

@@ -23,12 +23,28 @@ pub struct Formula {
     pub deprecation_reason: Option<String>,
     pub disable_reason: Option<String>,
     pub keg_only: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_keg_only_reason")]
     pub keg_only_reason: Option<serde_json::Value>,
     #[serde(default)]
     pub post_install_defined: bool,
     /// Path to the local .rb file (set for tap formulae; not serialized).
     #[serde(skip, default)]
     pub rb_path: Option<std::path::PathBuf>,
+}
+
+// Bincode can't infer the type of a JSON value. Existing binary indexes encode
+// Homebrew's reason and explanation as a map of strings. Keep raw JSON flexible.
+fn deserialize_keg_only_reason<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    if deserializer.is_human_readable() {
+        return Option::deserialize(deserializer);
+    }
+    let reason = Option::<std::collections::BTreeMap<String, String>>::deserialize(deserializer)?;
+    reason
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

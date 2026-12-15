@@ -15,39 +15,30 @@ pub fn catalog_match_score(name: &str, query: &str) -> Option<i32> {
     if n.contains(&q) {
         return Some(850);
     }
-    let words: Vec<&str> = n.split(|c: char| !c.is_alphanumeric()).collect();
-    for word in &words {
-        if *word == q {
-            return Some(800);
-        }
-    }
-    for word in &words {
-        if word.starts_with(&q) {
-            return Some(700);
-        }
-    }
     None
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn match_score(name: &str, desc: Option<&str>, query: &str) -> Option<i32> {
-    let mut best = catalog_match_score(name, query);
+    if let Some(score) = catalog_match_score(name, query) {
+        return Some(score);
+    }
     if let Some(desc) = desc {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
-            return best;
+            return None;
         }
         let desc_lower = desc.to_lowercase();
         if desc_lower.contains(&q) {
-            best = Some(best.map_or(300, |s| s.max(300)));
+            return Some(300);
         } else if q.contains('-') {
             let q_spaces = q.replace('-', " ");
             if desc_lower.contains(&q_spaces) {
-                best = Some(best.map_or(250, |s| s.max(250)));
+                return Some(250);
             }
         }
     }
-    best
+    None
 }
 
 #[cfg(test)]

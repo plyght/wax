@@ -251,15 +251,26 @@ async fn search_unix(cache: &Cache, raw_query: &str) -> Result<()> {
 
     cache.ensure_fresh().await?;
 
+    let catalog = crate::ui::Stage::new("search.catalog");
     let (formulae, casks) = cache.load_formulae_and_casks().await?;
+    drop(catalog);
 
+    let installed = crate::ui::Stage::new("search.installed");
     let state = InstallState::new()?;
     let installed_packages = state.load().await?;
     let cask_state = CaskState::new()?;
     let installed_casks = cask_state.load().await?;
+    drop(installed);
 
+    let matching = crate::ui::Stage::new("search.match");
     let results = find_unix_matches(&formulae, &casks, query);
+    drop(matching);
+    let output = crate::ui::Stage::new("search.output");
     print_unix_results(&results, &installed_packages, &installed_casks, query);
+    drop(output);
+    let _cleanup = crate::ui::Stage::new("search.cleanup");
+    drop(results);
+    drop((formulae, casks));
 
     Ok(())
 }
