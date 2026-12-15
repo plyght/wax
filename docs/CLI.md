@@ -315,12 +315,16 @@ wax i -v ripgrep
 3. Filters already-installed packages
 4. Detects install mode (user vs global)
 5. For each package:
-   - If bottle available and not --build-from-source: downloads bottles in parallel (max 8 concurrent)
+   - If a compatible bottle is available, reuses a verified archive or downloads it (up to eight bottles at once)
    - If bottle unavailable or --build-from-source: builds from source with detected build system
 6. Verifies SHA256 checksums (bottle or source)
 7. Extracts to Cellar directory
 8. Creates symlinks to bin/lib/include
 9. Updates installation state
+
+Wax keeps downloaded formula bottles under `bottles/` in its cache directory, keyed by SHA-256. A subsequent install verifies a private copy against the expected digest before extraction. A missing or corrupt archive triggers a new download. Removing cached archives frees space without uninstalling packages. An installed package check does not extract a bottle.
+
+Use `WAX_PROFILE=1 wax install --user hello` to time planning, cache lookup, download, verification, extraction, copying, relocation, linking and receipt writes. Stages for different packages can overlap. `bottle.cache_verify` runs inside `bottle.cache_lookup` on a cache hit.
 
 **Progress Display:**
 ```
@@ -362,7 +366,7 @@ Cellar, not just the active keg. `--dry-run` lists the selected version first,
 then any additional versions that would be removed.
 
 ```bash
-wax uninstall <name> [OPTIONS]
+wax uninstall <name>... [OPTIONS]
 wax rm <name> [OPTIONS]         # Shorthand
 wax remove <name> [OPTIONS]     # Alias
 wax delete <name> [OPTIONS]     # Alias
@@ -382,6 +386,7 @@ Uninstall cask instead of formula.
 **Examples:**
 ```bash
 wax uninstall tree
+wax uninstall duf dust hyperfine
 wax rm jq --dry-run
 wax uninstall --cask iterm2
 ```
@@ -395,6 +400,8 @@ For migrated tools, `wax uninstall ID [--dry-run]` routes qualified `cargo/`, `n
 4. Removes symlinks from bin/lib/include
 5. Removes from Cellar directory
 6. Updates installation state
+
+For multiple formulae, Wax scans the Cellar and Caskroom concurrently and builds one dependency index. It applies removals in argument order so later prompts reflect earlier removals. `WAX_PROFILE=1` reports the shared scan and dependency timings, then unlink, deletion and persistence times for each formula.
 
 **Interactive Confirmation:**
 ```

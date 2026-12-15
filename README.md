@@ -325,6 +325,34 @@ Requires Rust 1.70+. Key dependencies:
 
 ## Performance
 
+### Fresh installs, including downloads
+
+Wax `0.20.35` installed these packages **3.1× to 6.6× faster than Homebrew** on an Apple M5 Pro running macOS 27.0. Times are median wall-clock seconds (min–max) across five runs per tool, including downloads, verification, extraction and linking.
+
+| Install | Homebrew (s) | Wax (s) | Speedup |
+|---|---:|---:|---:|
+| `hello` | 3.017 (2.892–3.190) | 0.969 (0.636–2.731) | 3.1× |
+| `flac` with `libogg` | 6.696 (5.495–8.724) | 1.404 (1.224–2.046) | 4.8× |
+| `duf dust hyperfine` together | 5.213 (4.708–5.747) | 0.784 (0.710–1.254) | 6.6× |
+
+We alternated tool order with populated catalogs and empty bottle caches. Wax used `--user`. Homebrew `7.0.14-78-g2595f4b` ran from an isolated, nonstandard prefix with auto-update and cleanup disabled. We checked the bottle hashes and installed versions, ran the linked programs, then removed the test packages between runs. Network conditions and prefix location can affect these results.
+
+### Cached installs and removals
+
+Each cached install started with the packages removed and the downloaded archives retained. Wax verified each archive again before extraction. These medians exclude checks that only reported “already installed.”
+
+| Operation | Homebrew (ms) | Wax (ms) |
+|---|---:|---:|
+| Install `hello` from cache | 1,755 | 51 |
+| Install `flac` and `libogg` from cache | 5,816 | 489 |
+| Install `duf dust hyperfine` from cache | 3,675 | 79 |
+| Uninstall `hello` | 398 | 28 |
+| Uninstall `duf dust hyperfine` | 442 | 39 |
+
+Use `WAX_PROFILE=1` with `wax install` or `wax uninstall` to see [stage timings](docs/CLI.md#install). Concurrent downloads overlap, so their durations do not add up to elapsed time.
+
+### Warm-cache queries
+
 Wax returned these three warm-cache queries **22.3× to 42.3× faster than Homebrew** on an Apple M5 Pro running macOS 27.0. Times include process startup and output. Each cell shows the median and the full range in milliseconds.
 
 | Command | Homebrew (ms) | Wax (ms) | Speedup |
