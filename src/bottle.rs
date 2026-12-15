@@ -141,13 +141,33 @@ impl BottleDownloader {
             None
         };
 
-        // Probe with a tiny range request.  This also resolves any redirect chain
-        // (e.g. GHCR → Azure CDN pre-signed URL) and tells us the final URL and
-        // whether the server supports byte-range requests.
-        let (cdn_url, total_size, accepts_ranges) = self
-            .probe_url(url, &auth_token)
-            .await
-            .unwrap_or_else(|_| (url.to_string(), 0, false));
+        let multipart_sizes = Self::MULTIPART_THRESHOLD..=Self::MULTIPART_MAX_SIZE;
+        let known_size = cached_probe_size(url);
+        if max_connections <= 1 || known_size.is_some_and(|size| !multipart_sizes.contains(&size)) {
+            let response = self.request_download(url, &auth_token).await?;
+            return Self::stream_download(response, dest_path, 0, progress, totals).await;
+        }
+
+        // For a single registry bottle the first GET already follows the signed
+        // redirect. Keep its body unless the CDN can serve multiple ranges.
+        let (cdn_url, total_size, accepts_ranges) =
+            if known_size.is_none() && url.starts_with("https://ghcr.io/v2/") {
+                let response = self.request_download(url, &auth_token).await?;
+                let size = response.content_length().unwrap_or(0);
+                if !multipart_sizes.contains(&size)
+                    || !response
+                        .headers()
+                        .get("accept-ranges")
+                        .is_some_and(|v| v == "bytes")
+                {
+                    return Self::stream_download(response, dest_path, 0, progress, totals).await;
+                }
+                (response.url().to_string(), size, true)
+            } else {
+                self.probe_url(url, &auth_token)
+                    .await
+                    .unwrap_or_else(|_| (url.to_string(), 0, false))
+            };
 
         if let Some(t) = totals {
             if total_size > 0 {
@@ -160,10 +180,7 @@ impl BottleDownloader {
             total_size, accepts_ranges, max_connections
         );
         let totals_for_multipart = totals.cloned();
-        if accepts_ranges
-            && (Self::MULTIPART_THRESHOLD..=Self::MULTIPART_MAX_SIZE).contains(&total_size)
-            && max_connections > 1
-        {
+        if accepts_ranges && multipart_sizes.contains(&total_size) {
             match self
                 .download_multipart(
                     &cdn_url,
@@ -183,8 +200,8 @@ impl BottleDownloader {
             }
         }
 
-        self.download_single(url, dest_path, &auth_token, total_size, progress, totals)
-            .await
+        let response = self.request_download(url, &auth_token).await?;
+        Self::stream_download(response, dest_path, total_size, progress, totals).await
     }
 
     /// Makes a HEAD probe following all redirects to discover the final CDN URL,
@@ -260,14 +277,25 @@ impl BottleDownloader {
                 .map(|v| v == "bytes")
                 .unwrap_or(false);
 
-        // Content-Range: bytes 0-0/TOTAL → parse total
+        // HEAD has an empty body, so reqwest's content_length() can be zero.
+        // A range response's Content-Length describes only the requested slice.
         let total_size = resp
             .headers()
             .get("content-range")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.split('/').next_back())
             .and_then(|s| s.parse::<u64>().ok())
-            .or_else(|| resp.content_length())
+            .or_else(|| {
+                if status == 206 {
+                    return None;
+                }
+                resp.headers()
+                    .get("content-length")?
+                    .to_str()
+                    .ok()?
+                    .parse()
+                    .ok()
+            })
             .unwrap_or(0);
 
         Ok((final_url, total_size, accepts_ranges))
@@ -334,9 +362,14 @@ impl BottleDownloader {
                     .await
                     .map_err(WaxError::from)?;
 
-                if response.status().as_u16() != 206 {
+                if response.status().as_u16() != 206
+                    || !response
+                        .headers()
+                        .get("content-range")
+                        .is_some_and(|range| range == &format!("bytes {start}-{end}/{total_size}"))
+                {
                     return Err(WaxError::InstallError(format!(
-                        "Chunk {} got HTTP {} (not 206)",
+                        "Chunk {} got an invalid range response (HTTP {})",
                         i,
                         response.status()
                     )));
@@ -351,12 +384,16 @@ impl BottleDownloader {
                     .await
                     .map_err(WaxError::from)?;
 
+                let mut remaining = end - start + 1;
                 let mut response = response;
                 while let Some(piece) = response.chunk().await.map_err(WaxError::from)? {
                     if crate::signal::is_shutdown_requested() {
                         return Err(WaxError::Interrupted);
                     }
                     let n = piece.len() as u64;
+                    remaining = remaining.checked_sub(n).ok_or_else(|| {
+                        WaxError::InstallError(format!("Chunk {i} exceeded its range"))
+                    })?;
                     counter.fetch_add(n, Ordering::Relaxed);
                     if let Some(ref t) = totals_chunk {
                         t.downloaded.fetch_add(n, Ordering::Relaxed);
@@ -364,6 +401,9 @@ impl BottleDownloader {
                     file.write_all(&piece).await.map_err(WaxError::from)?;
                 }
                 file.flush().await.map_err(WaxError::from)?;
+                if remaining != 0 {
+                    return Err(WaxError::InstallError(format!("Chunk {i} ended early")));
+                }
 
                 Ok::<(), WaxError>(())
             }));
@@ -382,16 +422,15 @@ impl BottleDownloader {
         });
 
         let mut err: Option<String> = None;
+        // Drain all writers before a single-stream retry truncates the same file.
         for task in tasks {
             match task.await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    err = Some(e.to_string());
-                    break;
+                    err.get_or_insert_with(|| e.to_string());
                 }
                 Err(e) => {
-                    err = Some(e.to_string());
-                    break;
+                    err.get_or_insert_with(|| e.to_string());
                 }
             }
         }
@@ -424,15 +463,11 @@ impl BottleDownloader {
         Ok(())
     }
 
-    async fn download_single(
+    async fn request_download(
         &self,
         url: &str,
-        dest_path: &Path,
         auth_token: &Option<String>,
-        content_length: u64,
-        progress: Option<&ProgressBar>,
-        totals: Option<&DownloadTotals>,
-    ) -> Result<()> {
+    ) -> Result<reqwest::Response> {
         let mut request = self.client.get(url);
         if let Some(ref tok) = auth_token {
             request = request.header("Authorization", format!("Bearer {}", tok));
@@ -478,6 +513,16 @@ impl BottleDownloader {
             )));
         }
 
+        Ok(response)
+    }
+
+    async fn stream_download(
+        response: reqwest::Response,
+        dest_path: &Path,
+        content_length: u64,
+        progress: Option<&ProgressBar>,
+        totals: Option<&DownloadTotals>,
+    ) -> Result<()> {
         let total_size = response.content_length().unwrap_or(content_length);
         if let Some(pb) = progress {
             if total_size > 0 {
@@ -1719,6 +1764,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn small_download_reuses_size_probe_and_counts_bytes_once() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for method in ["HEAD", "GET"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                assert_eq!(
+                    lines.next().unwrap().unwrap(),
+                    format!("{method} / HTTP/1.1")
+                );
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                if method == "GET" {
+                    stream.write_all(b"wax").unwrap();
+                }
+            }
+        });
+        let dl = BottleDownloader {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("bottle");
+        let totals = DownloadTotals::default();
+        assert_eq!(dl.probe_size(&url).await, 3);
+        dl.download(&url, &dest, None, 8, Some(&totals))
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), b"wax");
+        assert_eq!(totals.expected.load(Ordering::Relaxed), 3);
+        assert_eq!(totals.downloaded.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn multipart_rejects_mismatched_ranges_and_rolls_back_progress() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for invalid in [false, true] {
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let headers: Vec<_> = BufReader::new(&stream)
+                        .lines()
+                        .map(|line| line.unwrap().to_ascii_lowercase())
+                        .take_while(|line| !line.is_empty())
+                        .collect();
+                    let range = headers
+                        .iter()
+                        .find_map(|line| line.strip_prefix("range: bytes="))
+                        .unwrap();
+                    let (returned, body) = match range {
+                        "0-3" => ("0-3", "abcd"),
+                        "4-6" if invalid => ("3-5", "def"),
+                        "4-6" => ("4-6", "efg"),
+                        _ => panic!("unexpected range {range}"),
+                    };
+                    write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {returned}/7\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            }
+        });
+        let dl = BottleDownloader {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("bottle");
+        let totals = DownloadTotals::default();
+        for invalid in [false, true] {
+            let result = dl
+                .download_multipart(&url, &dest, 7, None, 2, Some(totals.clone()))
+                .await;
+            assert_eq!(result.is_err(), invalid);
+            if !invalid {
+                assert_eq!(std::fs::read(&dest).unwrap(), b"abcdefg");
+            }
+            assert_eq!(totals.downloaded.load(Ordering::Relaxed), 7);
+        }
+        server.join().unwrap();
     }
 
     // ── num_connections ──────────────────────────────────────────────────────

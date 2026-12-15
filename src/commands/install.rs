@@ -1459,11 +1459,14 @@ pub(crate) async fn install_impl(
         })
         .collect();
 
-    // Probe all bottle URLs concurrently to get file sizes, then allocate
-    // connections proportionally by size from the global pool.
-    // Run multiple formula pipelines concurrently for parallel downloads.
+    // Only probe sizes to divide the pool between competing bottles. The
+    // downloader already probes each URL for range support and redirects.
     let concurrent_limit = 8;
-    let connections_map: std::collections::HashMap<String, usize> = {
+    let connections_map: std::collections::HashMap<String, usize> = if let [(name, _)] =
+        bottle_urls.as_slice()
+    {
+        std::collections::HashMap::from([(name.clone(), BottleDownloader::GLOBAL_CONNECTION_POOL)])
+    } else {
         use std::sync::Arc;
         let dl = Arc::clone(&downloader);
         let probe_tasks: Vec<_> = bottle_urls
