@@ -37,6 +37,7 @@ fn cached_probe_size(url: &str) -> Option<u64> {
     Some(*size)
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn store_probe_size(url: &str, size: u64) {
     if size == 0 {
         return;
@@ -50,22 +51,48 @@ pub struct BottleDownloader {
     client: reqwest::Client,
 }
 
+/// Installs a disposable extraction tree, consuming it on a same-volume rename.
 pub fn copy_extracted_bottle_to_cellar(
     extract_dir: &Path,
     name: &str,
     cellar_version: &str,
     formula_cellar: &Path,
 ) -> Result<()> {
-    use crate::ui::copy_dir_all;
-    let name_dir = extract_dir.join(name);
-    let actual_content_dir = name_dir.join(cellar_version);
-    if actual_content_dir.exists() {
-        copy_dir_all(&actual_content_dir, formula_cellar)
-    } else if name_dir.exists() {
-        copy_dir_all(&name_dir, formula_cellar)
-    } else {
-        copy_dir_all(extract_dir, formula_cellar)
+    crate::error::validate_package_name(name)?;
+    crate::error::validate_version(cellar_version)?;
+    if formula_cellar.is_symlink() || extract_dir.is_symlink() {
+        return Err(WaxError::InstallError(
+            "Refusing symlink as bottle root".into(),
+        ));
     }
+    let mut source = extract_dir.to_path_buf();
+    // Never promote an archive symlink to a keg root or follow it to a version.
+    for part in name.split('/').chain([cellar_version]) {
+        let next = source.join(part);
+        match next.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => source = next,
+            Ok(_) => {
+                return Err(WaxError::InstallError(format!(
+                    "Expected a bottle directory at {}",
+                    next.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if source != extract_dir.join(name) {
+                    source = extract_dir.to_path_buf();
+                }
+                break;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // Unix rename can atomically replace the empty directory made by install.
+    // Cross-device, nonempty or privileged destinations need the copy fallback.
+    #[cfg(unix)]
+    if std::fs::rename(&source, formula_cellar).is_ok() {
+        return Ok(());
+    }
+    crate::ui::copy_dir_all(&source, formula_cellar)
 }
 
 impl BottleDownloader {
@@ -91,8 +118,8 @@ impl BottleDownloader {
     /// excessive per-chunk memory usage.
     const MULTIPART_MAX_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 
-    /// Probe a URL to get its download size. Used before starting downloads to
-    /// allocate connections proportionally across packages by file size.
+    /// Windows package sources choose a connection count before downloading.
+    #[cfg(any(target_os = "windows", test))]
     pub async fn probe_size(&self, url: &str) -> u64 {
         if let Some(size) = cached_probe_size(url) {
             return size;
@@ -935,8 +962,14 @@ impl BottleDownloader {
             Err(_) => return Ok(()),
         };
 
-        if content.len() >= 4 && &content[0..4] == b"\x7fELF" {
-            return Self::relocate_elf(path, prefix, cellar, library, repository);
+        // Mach-O load commands (including universal slices) and ELF rpaths
+        // store their paths verbatim. Inspect bytes before launching tools.
+        let has_marker = has_homebrew_marker(&content);
+        if content.starts_with(b"\x7fELF") {
+            return Self::relocate_elf(path, prefix, cellar, library, repository, has_marker);
+        }
+        if !has_marker {
+            return Ok(());
         }
 
         // Detect Mach-O binaries (macOS): 32-bit, 64-bit, and fat/universal
@@ -945,16 +978,6 @@ impl BottleDownloader {
         }
 
         let mut content = content;
-        #[cfg(unix)]
-        let original_permissions = std::fs::metadata(path)?.permissions();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = original_permissions.clone();
-            perms.set_mode(perms.mode() | 0o200);
-            std::fs::set_permissions(path, perms)?;
-        }
-
         let mut modified = false;
         for placeholder in placeholders {
             let replacement = match *placeholder {
@@ -970,7 +993,7 @@ impl BottleDownloader {
                 if &content[i..i + placeholder_bytes.len()] == placeholder_bytes {
                     content.splice(i..i + placeholder_bytes.len(), replacement.iter().copied());
                     modified = true;
-                    i += replacement.len().max(placeholder_bytes.len());
+                    i += replacement.len();
                 } else {
                     i += 1;
                 }
@@ -978,11 +1001,21 @@ impl BottleDownloader {
         }
 
         if modified {
-            std::fs::write(path, &content)?;
+            #[cfg(unix)]
+            let original_permissions = std::fs::metadata(path)?.permissions();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = original_permissions.clone();
+                perms.set_mode(perms.mode() | 0o200);
+                std::fs::set_permissions(path, perms)?;
+            }
+            let written = std::fs::write(path, &content);
             #[cfg(unix)]
             {
                 std::fs::set_permissions(path, original_permissions)?;
             }
+            written?;
             debug!("Relocated: {:?}", path);
         }
         Ok(())
@@ -994,8 +1027,16 @@ impl BottleDownloader {
         cellar: &str,
         library: &str,
         repository: &str,
+        has_marker: bool,
     ) -> Result<()> {
         use std::process::Command;
+
+        // A prefix loader still overrides the interpreter even without markers.
+        let interpreter = format!("{}/lib/ld.so", prefix);
+        let set_interpreter = Path::new(&interpreter).exists();
+        if !has_marker && !set_interpreter {
+            return Ok(());
+        }
 
         let Some(patchelf) = which_patchelf() else {
             debug!("patchelf not found, skipping ELF relocation for {:?}", path);
@@ -1024,8 +1065,7 @@ impl BottleDownloader {
             }
         };
 
-        let interpreter = format!("{}/lib/ld.so", prefix);
-        if Path::new(&interpreter).exists() {
+        if set_interpreter {
             let output = Command::new(&patchelf)
                 .args(["--set-interpreter", &interpreter, path_str])
                 .output();
@@ -1039,11 +1079,13 @@ impl BottleDownloader {
             }
         }
 
-        if let Ok(output) = Command::new(&patchelf)
-            .args(["--print-rpath", path_str])
-            .output()
-        {
-            if output.status.success() {
+        if has_marker {
+            if let Some(output) = Command::new(&patchelf)
+                .args(["--print-rpath", path_str])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+            {
                 let rpath = String::from_utf8_lossy(&output.stdout);
                 let new_rpath = rpath
                     .replace("@@HOMEBREW_PREFIX@@", prefix)
@@ -1112,6 +1154,11 @@ impl BottleDownloader {
 
         Ok(())
     }
+}
+
+fn has_homebrew_marker(content: &[u8]) -> bool {
+    const MARKER: &[u8] = b"@@HOMEBREW_";
+    content.contains(&b'@') && content.windows(MARKER.len()).any(|window| window == MARKER)
 }
 
 fn relocate_homebrew_placeholders(
@@ -2055,6 +2102,43 @@ mod tests {
     }
 
     #[test]
+    fn relocation_marker_scan_checks_binary_paths_beyond_the_header() {
+        assert!(!has_homebrew_marker(b"\xcf\xfa\xed\xfe\0@rpath/lib"));
+        assert!(!has_homebrew_marker(b"\x7fELF\0$ORIGIN/lib"));
+        let mut universal = b"\xca\xfe\xba\xbe".to_vec();
+        universal.resize(65532, 0);
+        universal.extend_from_slice(b"@@HOMEBREW_LIBRARY@@/lib");
+        assert!(has_homebrew_marker(&universal));
+        assert!(has_homebrew_marker(b"\x7fELF\0@@HOMEBREW_REPOSITORY@@"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relocate_bottle_preserves_read_only_modes_and_ignores_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let mut outside = NamedTempFile::new().unwrap();
+        outside.write_all(b"@@HOMEBREW_PREFIX@@").unwrap();
+        symlink(outside.path(), dir.path().join("link")).unwrap();
+        let plain = dir.path().join("plain");
+        let script = dir.path().join("script");
+        std::fs::write(&plain, b"unchanged").unwrap();
+        std::fs::write(&script, b"@@HOMEBREW_PREFIX@@@@HOMEBREW_PREFIX@@").unwrap();
+        for path in [&plain, &script] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        BottleDownloader::relocate_bottle(dir.path(), "/opt").unwrap();
+        assert_eq!(std::fs::read(&script).unwrap(), b"/opt/opt");
+        assert_eq!(
+            std::fs::read(outside.path()).unwrap(),
+            b"@@HOMEBREW_PREFIX@@"
+        );
+        for path in [&plain, &script] {
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o555);
+        }
+    }
+
+    #[test]
     fn relocate_file_replaces_longer_text_paths() {
         let mut f = NamedTempFile::new().unwrap();
         f.write_all(b"exec @@HOMEBREW_CELLAR@@/odin/bin/odin\nlib @@HOMEBREW_LIBRARY@@/Homebrew\nrepo @@HOMEBREW_REPOSITORY@@/bin\n")
@@ -2132,6 +2216,37 @@ mod tests {
     }
 
     #[test]
+    fn copy_extracted_bottle_merges_nonempty_destination() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("new"), b"new").unwrap();
+        std::fs::write(dst.path().join("old"), b"old").unwrap();
+        copy_extracted_bottle_to_cellar(src.path(), "myformula", "1.0.0", dst.path()).unwrap();
+        assert_eq!(std::fs::read(dst.path().join("new")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dst.path().join("old")).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_extracted_bottle_rejects_symlink_layout_roots() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("1.0.0")).unwrap();
+        for root in ["myformula", "myformula/1.0.0"] {
+            let src = tempfile::tempdir().unwrap();
+            let link = src.path().join(root);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(outside.path(), link).unwrap();
+            let dst = src.path().join("cellar");
+            assert!(
+                copy_extracted_bottle_to_cellar(src.path(), "myformula", "1.0.0", &dst).is_err()
+            );
+            assert!(!dst.exists());
+            assert!(outside.path().join("1.0.0").is_dir());
+        }
+    }
+
+    #[test]
     fn copy_extracted_bottle_to_cellar_uses_actual_content_dir() {
         let extract_dir = tempfile::tempdir().unwrap();
         let name = "myformula";
@@ -2153,6 +2268,8 @@ mod tests {
 
         let contents = std::fs::read_to_string(formula_cellar.path().join("file.txt")).unwrap();
         assert_eq!(contents, "actual");
+        #[cfg(unix)]
+        assert!(!actual_content_dir.exists());
     }
 
     #[test]

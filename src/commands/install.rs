@@ -1068,7 +1068,10 @@ pub(crate) async fn install_impl(
         ensure_install_taps(cache, &mut tap_manager, package_names, quiet).await?;
     }
 
+    let catalog = crate::ui::Stage::new("install.catalog");
     let (mut formulae, all_casks) = cache.load_formulae_and_casks().await?;
+    drop(catalog);
+    let plan = crate::ui::Stage::new("install.plan");
     let migrated: Vec<String> = package_names
         .iter()
         .map(|name| {
@@ -1393,6 +1396,7 @@ pub(crate) async fn install_impl(
         })
         .count();
 
+    drop(plan);
     let user_direct_formula_count = user_direct_formula_names.len();
 
     // "All downloads" only for multiple *user-requested* formulae with multiple bottle
@@ -1419,17 +1423,17 @@ pub(crate) async fn install_impl(
         );
         overall_pb.set_message("All downloads");
         let totals_w = totals.clone();
-        let overall_w = overall_pb.clone();
+        let overall_w = overall_pb;
+        let guard = crate::ui::ProgressGuard::new(overall_w.clone());
         let hide_w = Arc::clone(&hide_formula_overall);
         Some(tokio::spawn(async move {
+            let _guard = guard;
             loop {
                 if hide_w.load(Ordering::Relaxed) {
-                    overall_w.finish_and_clear();
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 if hide_w.load(Ordering::Relaxed) {
-                    overall_w.finish_and_clear();
                     return;
                 }
                 let pos = totals_w.downloaded.load(Ordering::Relaxed);
@@ -1445,76 +1449,8 @@ pub(crate) async fn install_impl(
 
     let downloader = Arc::new(BottleDownloader::new());
 
-    // Collect (name, url) for every package that has a bottle on this platform.
-    let bottle_urls: Vec<(String, String)> = packages_to_install
-        .iter()
-        .filter(|_pkg| !build_from_source)
-        .filter_map(|pkg| {
-            let f = pkg.bottle.as_ref()?.stable.as_ref()?;
-            if !f.compatible_with(&cellar) {
-                return None;
-            }
-            let file = f.file_for_platform(&platform)?;
-            Some((pkg.name.clone(), file.url.clone()))
-        })
-        .collect();
-
-    // Only probe sizes to divide the pool between competing bottles. The
-    // downloader already probes each URL for range support and redirects.
-    let concurrent_limit = 8;
-    let connections_map: std::collections::HashMap<String, usize> = if let [(name, _)] =
-        bottle_urls.as_slice()
-    {
-        std::collections::HashMap::from([(name.clone(), BottleDownloader::GLOBAL_CONNECTION_POOL)])
-    } else {
-        use std::sync::Arc;
-        let dl = Arc::clone(&downloader);
-        let probe_tasks: Vec<_> = bottle_urls
-            .iter()
-            .map(|(name, url)| {
-                let dl = Arc::clone(&dl);
-                let url = url.clone();
-                let name = name.clone();
-                tokio::spawn(async move { (name, dl.probe_size(&url).await) })
-            })
-            .collect();
-
-        let mut sizes: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-        for task in probe_tasks {
-            if let Ok((name, size)) = task.await {
-                sizes.insert(name, size);
-            }
-        }
-
-        let total_size: u64 = sizes.values().sum();
-        let pool = BottleDownloader::GLOBAL_CONNECTION_POOL;
-        let n = bottle_urls.len().max(1);
-        let mut allocs: Vec<(String, usize, f64)> = sizes
-            .iter()
-            .map(|(name, &size)| {
-                if total_size == 0 {
-                    let base = pool / n;
-                    (name.clone(), base.max(1), 0.0)
-                } else {
-                    let exact = pool as f64 * size as f64 / total_size as f64;
-                    let base = (exact.floor() as usize).max(1);
-                    (name.clone(), base, exact - base as f64)
-                }
-            })
-            .collect();
-        // Distribute remaining connections by largest fractional part
-        let used: usize = allocs.iter().map(|(_, c, _)| *c).sum();
-        let mut remaining = pool.saturating_sub(used);
-        allocs.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-        for (_, c, _) in allocs.iter_mut() {
-            if remaining == 0 {
-                break;
-            }
-            *c += 1;
-            remaining -= 1;
-        }
-        allocs.into_iter().map(|(name, c, _)| (name, c)).collect()
-    };
+    let concurrent_limit = formula_bottle_count.clamp(1, 8);
+    let conns = BottleDownloader::connection_budget(concurrent_limit);
 
     let semaphore = Arc::new(Semaphore::new(concurrent_limit));
     let mut tasks = JoinSet::new();
@@ -1595,19 +1531,17 @@ pub(crate) async fn install_impl(
         let version = pkg.versions.stable.clone();
         let rebuild = pkg.bottle_rebuild();
 
-        let pkg_connections = connections_map.get(&name).copied().unwrap_or(1);
-
         if let Some(ext_pb) = external_pb {
             let tarball_path = temp_dir.path().join(format!("{}-{}.tar.gz", name, version));
 
             downloader
-                .download(&url, &tarball_path, Some(ext_pb), pkg_connections, None)
+                .download_verified(&url, &tarball_path, &sha256, ext_pb, conns, None)
                 .await?;
 
-            crate::digest::verify_sha256_file(&tarball_path, &sha256)?;
-
             let extract_dir = temp_dir.path().join(&name);
+            let extract = crate::ui::Stage::new("bottle.extract");
             BottleDownloader::extract(&tarball_path, &extract_dir)?;
+            drop(extract);
 
             // Transition download bar → install spinner in-place by cloning the handle
             // (indicatif clones share the same underlying state).
@@ -1621,6 +1555,7 @@ pub(crate) async fn install_impl(
 
             install_extracted_bottle(
                 &name,
+                pkg,
                 &version,
                 &extract_dir,
                 sha256,
@@ -1641,7 +1576,6 @@ pub(crate) async fn install_impl(
         let downloader = Arc::clone(&downloader);
         let semaphore = Arc::clone(&semaphore);
         let temp_dir = Arc::clone(&temp_dir);
-        let conns = pkg_connections;
         let pipe_totals = formula_pipeline_totals.clone();
         let net_done_f = Arc::clone(&formula_net_phase_done);
         let hide_f = Arc::clone(&hide_formula_overall);
@@ -1673,7 +1607,14 @@ pub(crate) async fn install_impl(
             let tarball_path = temp_dir.path().join(format!("{}-{}.tar.gz", name, version));
 
             let dl = downloader
-                .download(&url, &tarball_path, Some(&pb), conns, pipe_totals.as_ref())
+                .download_verified(
+                    &url,
+                    &tarball_path,
+                    &sha256,
+                    &pb,
+                    conns,
+                    pipe_totals.as_ref(),
+                )
                 .await;
             pb.finish_and_clear();
 
@@ -1687,9 +1628,8 @@ pub(crate) async fn install_impl(
 
             dl?;
 
-            crate::digest::verify_sha256_file(&tarball_path, &sha256)?;
-
             let extract_dir = temp_dir.path().join(&name);
+            let _extract = crate::ui::Stage::new("bottle.extract");
             BottleDownloader::extract(&tarball_path, &extract_dir)?;
 
             Ok::<_, WaxError>((name, version, extract_dir, sha256, rebuild))
@@ -1724,6 +1664,7 @@ pub(crate) async fn install_impl(
                 };
                 match install_extracted_bottle(
                     &name,
+                    by_name[name.as_str()],
                     &version,
                     &extract_dir,
                     bottle_sha,
@@ -1772,6 +1713,7 @@ pub(crate) async fn install_impl(
 
     hide_formula_overall.store(true, Ordering::SeqCst);
     if let Some(poller) = formula_overall_poller {
+        poller.abort();
         let _ = poller.await;
     }
 
@@ -1948,6 +1890,7 @@ fn cellar_version_from_bottle_layout(name_dir: &Path, stable: &str, bottle_rebui
 #[allow(clippy::too_many_arguments)]
 pub async fn install_extracted_bottle(
     name: &str,
+    formula: &Formula,
     version: &str,
     extract_dir: &std::path::Path,
     bottle_sha: String,
@@ -2027,6 +1970,7 @@ pub async fn install_extracted_bottle(
         })?;
 
     step!("copying to cellar...");
+    let copy = crate::ui::Stage::new("bottle.copy");
     crate::bottle::copy_extracted_bottle_to_cellar(
         extract_dir,
         name,
@@ -2034,8 +1978,10 @@ pub async fn install_extracted_bottle(
         &formula_cellar,
     )?;
 
+    drop(copy);
     step!("relocating...");
     {
+        let _relocate = crate::ui::Stage::new("bottle.relocate");
         let prefix = install_mode.prefix()?;
         let default_prefix = if cfg!(target_os = "macos") {
             "/opt/homebrew"
@@ -2048,17 +1994,8 @@ pub async fn install_extracted_bottle(
         )?;
     }
 
-    let cached_formula = state
-        .load_formulae_from_cache()
-        .await
-        .ok()
-        .and_then(|formulae| {
-            formulae
-                .iter()
-                .find(|f| f.name == name || f.full_name == name)
-                .cloned()
-        });
-    if cached_formula.as_ref().and_then(|f| f.keg_only) == Some(true) {
+    let link = crate::ui::Stage::new("bottle.link");
+    if formula.keg_only == Some(true) {
         step!("linking opt (keg-only)...");
         crate::install::create_opt_link(name, &cellar_version, cellar, install_mode).await?;
     } else {
@@ -2066,16 +2003,13 @@ pub async fn install_extracted_bottle(
         create_symlinks(name, &cellar_version, cellar, false, install_mode).await?;
     }
 
-    if run_scripts && state.load().await?.contains_key(name) {
-        // Auto-run postinstall if possible
-        if cached_formula
-            .as_ref()
-            .is_some_and(|f| f.post_install_defined)
-        {
-            let _ = postinstall_impl(name, install_mode, true).await;
-        }
+    drop(link);
+    if run_scripts && formula.post_install_defined && state.load().await?.contains_key(name) {
+        let _post = crate::ui::Stage::new("bottle.postinstall");
+        let _ = postinstall_impl(name, install_mode, true).await;
     }
 
+    let _receipt = crate::ui::Stage::new("bottle.receipt");
     let package = InstalledPackage {
         name: name.to_string(),
         version: cellar_version.clone(),

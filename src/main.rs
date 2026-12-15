@@ -2,6 +2,7 @@ mod adopt;
 mod advisory;
 mod api;
 mod bottle;
+mod bottle_cache;
 mod builder;
 mod cache;
 mod cask;

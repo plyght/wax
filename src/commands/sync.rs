@@ -307,29 +307,11 @@ async fn download_and_extract_packages(
     let downloader = Arc::new(BottleDownloader::new());
     // All packages download simultaneously; the semaphore only caps extreme cases.
     let concurrent_limit = entries.len().clamp(1, 32);
+    let conns = BottleDownloader::connection_budget(concurrent_limit);
     let semaphore = Arc::new(Semaphore::new(concurrent_limit));
 
-    // Probe all URLs concurrently for sizes so each download gets an appropriate
-    // connection count (larger files get more parallel connections).
-    let probe_tasks: Vec<_> = entries
-        .iter()
-        .map(|e| {
-            let dl = Arc::clone(&downloader);
-            let url = e.url.clone();
-            tokio::spawn(async move { dl.probe_size(&url).await })
-        })
-        .collect();
-
-    let mut sizes: Vec<u64> = Vec::with_capacity(entries.len());
-    for task in probe_tasks {
-        sizes.push(task.await.unwrap_or(0));
-    }
-
     let mut tasks = Vec::new();
-    for (entry, size) in entries.into_iter().zip(sizes) {
-        let conns =
-            BottleDownloader::num_connections(size, BottleDownloader::MAX_CONNECTIONS_PER_DOWNLOAD);
-
+    for entry in entries {
         let downloader = Arc::clone(&downloader);
         let semaphore = Arc::clone(&semaphore);
         let temp_dir = Arc::clone(&temp_dir);
@@ -361,14 +343,12 @@ async fn download_and_extract_packages(
                 .join(format!("{}-{}.tar.gz", entry.name, entry.version));
 
             downloader
-                .download(&entry.url, &tarball_path, Some(&pb), conns, None)
+                .download_verified(&entry.url, &tarball_path, &entry.sha256, &pb, conns, None)
                 .await?;
             pb.finish_and_clear();
 
             // Release permit before extraction so another download can start.
             drop(permit);
-
-            crate::digest::verify_sha256_file(&tarball_path, &entry.sha256)?;
 
             let extract_dir = temp_dir.path().join(&entry.name);
             BottleDownloader::extract(&tarball_path, &extract_dir)?;

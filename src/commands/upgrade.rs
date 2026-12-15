@@ -41,10 +41,9 @@ pub struct OutdatedPackage {
 
 struct PreDownloaded {
     name: String,
-    version: String,
+    formula: Arc<crate::api::Formula>,
     extract_dir: std::path::PathBuf,
     bottle_sha: String,
-    bottle_rebuild: u32,
     _temp_dir: Arc<TempDir>,
 }
 
@@ -305,10 +304,11 @@ async fn apply_one_formula_package_upgrade(
                 };
                 let r = install::install_extracted_bottle(
                     &dl.name,
-                    &dl.version,
+                    &dl.formula,
+                    &dl.formula.versions.stable,
                     &dl.extract_dir,
                     dl.bottle_sha,
-                    dl.bottle_rebuild,
+                    dl.formula.bottle_rebuild(),
                     &pkg_cellar,
                     pkg_install_mode,
                     platform,
@@ -500,92 +500,33 @@ async fn upgrade_outdated(
     let formula_by_name: HashMap<&str, &crate::api::Formula> =
         formulae.iter().map(|f| (f.name.as_str(), f)).collect();
 
-    let upgrade_formulae: Arc<HashMap<String, crate::api::Formula>> = Arc::new(
-        formula_packages
-            .iter()
-            .filter_map(|p| {
-                formula_by_name
-                    .get(p.name.as_str())
-                    .map(|f| (p.name.clone(), (*f).clone()))
-            })
-            .collect(),
-    );
-
-    let downloader = Arc::new(BottleDownloader::new());
-
-    // Collect (name, url) for all formula bottles to be downloaded.
-    let formula_bottle_urls: Vec<(String, String)> = formula_packages
+    let upgrade_formulae: HashMap<String, Arc<crate::api::Formula>> = formula_packages
         .iter()
-        .filter_map(|pkg| {
-            let formula = formula_by_name.get(pkg.name.as_str())?;
-            let bottle_info = formula.bottle.as_ref()?.stable.as_ref()?;
-            let bottle_file = bottle_info.file_for_platform(&platform)?;
-            Some((pkg.name.clone(), bottle_file.url.clone()))
+        .filter_map(|p| {
+            formula_by_name
+                .get(p.name.as_str())
+                .map(|f| (p.name.clone(), Arc::new((*f).clone())))
         })
         .collect();
 
-    // Probe all bottle sizes concurrently, then allocate connections proportionally.
-    // All upgrades download simultaneously; limit only caps extreme scenarios.
-    let formula_upgrade_count = formula_bottle_urls.len().max(1);
-    let upgrade_concurrent_limit = formula_upgrade_count.min(32);
-    let upgrade_connections_map: HashMap<String, usize> = {
-        let probe_tasks: Vec<_> = formula_bottle_urls
-            .iter()
-            .map(|(name, url)| {
-                let dl = Arc::clone(&downloader);
-                let url = url.clone();
-                let name = name.clone();
-                tokio::spawn(async move { (name, dl.probe_size(&url).await) })
-            })
-            .collect();
+    let downloader = Arc::new(BottleDownloader::new());
 
-        let mut sizes: HashMap<String, u64> = HashMap::new();
-        for task in probe_tasks {
-            if let Ok((name, size)) = task.await {
-                sizes.insert(name, size);
-            }
-        }
-
-        let total_size: u64 = sizes.values().sum();
-        let pool = BottleDownloader::GLOBAL_CONNECTION_POOL;
-        let n = formula_bottle_urls.len().max(1);
-        // Guarantee at least 2 connections per package when the pool allows it
-        // (multipart requires max_connections > 1 to activate).
-        let min_conns = if pool / n >= 2 { 2usize } else { 1usize };
-        let mut allocs: Vec<(String, usize, f64)> = sizes
-            .iter()
-            .map(|(name, &size)| {
-                if total_size == 0 {
-                    let base = pool / n;
-                    (name.clone(), base.max(min_conns), 0.0)
-                } else {
-                    let exact = pool as f64 * size as f64 / total_size as f64;
-                    let base = (exact.floor() as usize).max(min_conns);
-                    (name.clone(), base, exact - base as f64)
-                }
-            })
-            .collect();
-        // Distribute remaining connections by largest fractional part
-        let used: usize = allocs.iter().map(|(_, c, _)| *c).sum();
-        let mut remaining = pool.saturating_sub(used);
-        allocs.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-        for (_, c, _) in allocs.iter_mut() {
-            if remaining == 0 {
-                break;
-            }
-            *c += 1;
-            remaining -= 1;
-        }
-        allocs.into_iter().map(|(name, c, _)| (name, c)).collect()
-    };
-
-    let semaphore = Arc::new(Semaphore::new(upgrade_concurrent_limit));
+    let bottle_count = upgrade_formulae
+        .values()
+        .filter_map(|formula| {
+            let bottle_info = formula.bottle.as_ref()?.stable.as_ref()?;
+            bottle_info.file_for_platform(&platform)
+        })
+        .count();
+    let concurrent_limit = bottle_count.clamp(1, 32);
+    let conns = BottleDownloader::connection_budget(concurrent_limit);
+    let semaphore = Arc::new(Semaphore::new(concurrent_limit));
     let temp_dir = Arc::new(TempDir::new()?);
 
     let formula_totals = Arc::new(DownloadTotals::default());
     let hide_formula_dl = Arc::new(AtomicBool::new(false));
 
-    let overall_formula_pb = if formula_bottle_urls.len() > 1 {
+    let overall_formula_pb = if bottle_count > 1 {
         let pb = multi.insert(0, ProgressBar::new(0));
         pb.set_style(
             ProgressStyle::default_bar()
@@ -642,15 +583,12 @@ async fn upgrade_outdated(
     let overall_pb_done = overall_formula_pb.clone();
     let mut overall_pb_guard_capture = overall_pb_guard;
 
-    let connection_map_for_producer = upgrade_connections_map.clone();
     let producer_tx = tx.clone();
-    let formula_packages_for_producer = formula_packages.clone();
-    let upgrade_formulae_for_producer = Arc::clone(&upgrade_formulae);
     let platform_for_producer = platform.clone();
     let multi_for_producer = multi.clone();
     let producer_handle = tokio::spawn(async move {
         let mut producer_js: JoinSet<std::result::Result<(), WaxError>> = JoinSet::new();
-        for pkg in formula_packages_for_producer.iter().cloned() {
+        for pkg in formula_packages {
             let tx = producer_tx.clone();
             let sem = Arc::clone(&semaphore);
             let tmp = Arc::clone(&temp_dir);
@@ -658,20 +596,13 @@ async fn upgrade_outdated(
             let dl = Arc::clone(&downloader);
             let totals = Arc::clone(&formula_totals);
             let platform_s = platform_for_producer.clone();
-            let conns = connection_map_for_producer
-                .get(&pkg.name)
-                .copied()
-                .unwrap_or(1);
-            let formula_opt = upgrade_formulae_for_producer.get(&pkg.name).cloned();
-
-            if formula_opt.is_none() {
+            let Some(formula) = upgrade_formulae.get(&pkg.name).cloned() else {
                 producer_js.spawn(async move {
                     let _ = tx.send(FormulaUpgradeMsg::Fallback(pkg)).await;
                     Ok::<(), WaxError>(())
                 });
                 continue;
-            }
-            let formula = formula_opt.unwrap();
+            };
             let Some(bottle_info) = formula.bottle.as_ref().and_then(|b| b.stable.as_ref()) else {
                 producer_js.spawn(async move {
                     let _ = tx.send(FormulaUpgradeMsg::Fallback(pkg)).await;
@@ -690,8 +621,6 @@ async fn upgrade_outdated(
             let url = bottle_file.url.clone();
             let sha256 = bottle_file.sha256.clone();
             let name = pkg.name.clone();
-            let version = formula.versions.stable.clone();
-            let rebuild = formula.bottle_rebuild();
 
             producer_js.spawn(async move {
                 let task_name = name.clone();
@@ -710,26 +639,29 @@ async fn upgrade_outdated(
                     let permit = sem.acquire().await.unwrap();
                     crate::signal::check_cancelled()?;
 
-                    let tarball = tmp.path().join(format!("{}-{}.tar.gz", name, version));
-
-                    let download_result = dl
-                        .download(&url, &tarball, Some(&pb), conns, Some(totals.as_ref()))
-                        .await;
-                    download_result?;
+                    let tarball = tmp
+                        .path()
+                        .join(format!("{}-{}.tar.gz", name, formula.versions.stable));
+                    dl.download_verified(
+                        &url,
+                        &tarball,
+                        &sha256,
+                        &pb,
+                        conns,
+                        Some(totals.as_ref()),
+                    )
+                    .await?;
 
                     drop(permit);
-
-                    crate::digest::verify_sha256_file(&tarball, &sha256)?;
 
                     let extract_dir = tmp.path().join(&name);
                     BottleDownloader::extract(&tarball, &extract_dir)?;
 
                     Ok::<_, WaxError>(PreDownloaded {
                         name,
-                        version,
+                        formula,
                         extract_dir,
                         bottle_sha: sha256,
-                        bottle_rebuild: rebuild,
                         _temp_dir: tmp,
                     })
                 }

@@ -187,7 +187,7 @@ pub async fn version_install(
     cache.ensure_fresh().await?;
 
     let formulae = cache.load_all_formulae().await?;
-    formulae
+    let formula = formulae
         .iter()
         .find(|f| f.name == formula_name || f.full_name == formula_name)
         .ok_or_else(|| WaxError::FormulaNotFound(formula_name.to_string()))?;
@@ -274,18 +274,11 @@ pub async fn version_install(
     );
     pb.set_message(format!("{}@{}", formula_name, version));
 
+    let conns = BottleDownloader::connection_budget(1);
     downloader
-        .download(
-            &blob_url,
-            &tarball_path,
-            Some(&pb),
-            BottleDownloader::GLOBAL_CONNECTION_POOL,
-            None,
-        )
+        .download_verified(&blob_url, &tarball_path, &sha256, &pb, conns, None)
         .await?;
     pb.finish_and_clear();
-
-    crate::digest::verify_sha256_file(&tarball_path, &sha256)?;
 
     let extract_dir = temp_dir.path().join(formula_name);
     BottleDownloader::extract(&tarball_path, &extract_dir)?;
@@ -293,6 +286,7 @@ pub async fn version_install(
     let cellar = install_mode.cellar_path()?;
     install_extracted_bottle(
         formula_name,
+        formula,
         version,
         &extract_dir,
         sha256,
