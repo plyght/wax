@@ -325,15 +325,15 @@ Requires Rust 1.70+. Key dependencies:
 
 ## Performance
 
-Wax returned these three warm-cache queries **8.8× to 12.5× faster than Homebrew** on an Apple M5 Pro running macOS 27.0. Times include process startup and output. Each cell shows the median and the full range in milliseconds.
+Wax returned these three warm-cache queries **22.3× to 42.3× faster than Homebrew** on an Apple M5 Pro running macOS 27.0. Times include process startup and output. Each cell shows the median and the full range in milliseconds.
 
 | Command | Homebrew (ms) | Wax (ms) | Speedup |
 |---|---:|---:|---:|
-| `search nginx` | 365 (340–391) | 37 (36–41) | 9.9× |
-| `info nginx` | 463 (368–487) | 37 (35–39) | 12.5× |
-| `deps --tree nginx` | 317 (307–326) | 36 (35–39) | 8.8× |
+| `search nginx` | 601 (466–1,008) | 27 (18–37) | 22.3× |
+| `info nginx` | 507 (459–702) | 12 (10–15) | 42.3× |
+| `deps --tree nginx` | 425 (415–443) | 12 (12–13) | 35.4× |
 
-We ran Homebrew `7.0.14-78-g2595f4b` and Wax `d2bc581` (release build) nine times each, alternating order after one warmup. Network access was blocked during measurement. Both found nginx, reported version 1.31.11 and listed the same dependencies. Wax also searches descriptions, while Homebrew prints more detail for `info`. These timings cover queries only, not installs or updates.
+We ran Homebrew `7.0.14-78-g2595f4b` and Wax `0.20.34` (release build) nine times each, alternating order after one warmup. Network access was blocked during measurement. Both found nginx, reported version 1.31.11 and listed the same dependencies. Wax also searches descriptions, while Homebrew prints more detail for `info`. These timings exclude the first query that builds Wax’s compact index, installs and updates.
 
 To compare the tools with populated caches, run:
 
@@ -341,6 +341,8 @@ To compare the tools with populated caches, run:
 cargo build --release --locked
 bash benchmark.sh --queries-only --runs 9 --wax ./target/release/wax
 ```
+
+Run `WAX_PROFILE=1 ./target/release/wax search nginx` separately to see [per-stage timings](docs/CLI.md#options) for catalog loading, tap indexes, matching and cleanup.
 
 The [comparison script](benchmark.sh) checks results and disables Homebrew analytics and auto-updates. For older install and update measurements, see [historical comparisons](docs/comparison.md). To compare two Wax builds, use [benchmark-local.py](benchmark-local.py).
 
