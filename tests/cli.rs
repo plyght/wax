@@ -397,6 +397,72 @@ mod provenance {
     }
 
     #[test]
+    fn batch_uninstall_updates_dependents_and_stops_at_provenance_conflict() {
+        let h = Home::new();
+        let keg = h.package("1.0.0");
+        let entry = h.path(".local/bin/tool");
+        executable(&entry, b"original tool");
+        success(&h.replace(&entry, false));
+
+        let a = "wax-a-listtest";
+        let b = "wax-b-listtest";
+        let cellar = h.path(".local/wax/Cellar");
+        for name in [a, b] {
+            fs::create_dir_all(cellar.join(name).join("1.0.0/bin")).unwrap();
+        }
+        let formula = |name: &str, dependency: &str| {
+            json!({"name":name,"full_name":name,"homepage":"","dependencies":[dependency],
+                "versions":{"stable":"1.0.0","bottle":false}})
+        };
+        fs::write(
+            h.path(".wax/cache/formulae.json"),
+            json!([formula(a, b), formula(PACKAGE, a)]).to_string(),
+        )
+        .unwrap();
+        let lock_path = h.path(".wax/wax.lock");
+        let lock = [a, b, PACKAGE]
+            .map(|name| format!("[packages.{name}]\nversion = '1.0.0'\nbottle = ''\n"))
+            .join("");
+        fs::write(&lock_path, lock).unwrap();
+        let out = h
+            .command()
+            .env("WAX_PROFILE", "1")
+            .args(["uninstall", "--yes", a, b, PACKAGE])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !out.status.success() && stderr.contains("Restore provenance entrypoint"),
+            "{stderr}"
+        );
+        assert!(
+            stdout.contains(&format!("{a} is a dependency of:")),
+            "{stdout}"
+        );
+        assert!(
+            !stdout.contains(&format!("{b} is a dependency of:")),
+            "{stdout}"
+        );
+        let state: Value =
+            serde_json::from_slice(&fs::read(h.path(".wax/installed.json")).unwrap()).unwrap();
+        let lock = fs::read_to_string(lock_path).unwrap();
+        for name in [a, b] {
+            assert!(!cellar.join(name).exists() && state.get(name).is_none());
+            assert!(!lock.contains(name));
+        }
+        assert!(keg.exists() && state.get(PACKAGE).is_some());
+        assert!(lock.contains(PACKAGE));
+        for stage in ["uninstall.snapshot", "uninstall.dependencies"] {
+            assert_eq!(
+                stderr.matches(&format!("wax-profile\t{stage}\t")).count(),
+                1,
+                "{stderr}"
+            );
+        }
+    }
+
+    #[test]
     fn restore_preserves_intervening_changes_and_uninstall_requires_restore() {
         let h = Home::new();
         let keg = h.package("1.0.0");

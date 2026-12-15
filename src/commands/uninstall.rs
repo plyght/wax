@@ -5,10 +5,11 @@ use crate::error::{Result, WaxError};
 use crate::install::{remove_symlinks, InstallState};
 use crate::lockfile::Lockfile;
 use crate::signal::{clear_current_op, set_current_op};
-use crate::ui::SPINNER_TICK_CHARS;
+use crate::ui::{Stage, SPINNER_TICK_CHARS};
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
 use inquire::Confirm;
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -19,6 +20,64 @@ static ZAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(f
 
 pub fn set_zap(enabled: bool) {
     ZAP.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+struct Batch {
+    dry_run: bool,
+    cask: bool,
+    snapshot: Option<adopt::InstalledSnapshot>,
+    dependents: Option<HashMap<String, Vec<String>>>,
+}
+
+impl Batch {
+    fn new(dry_run: bool, cask: bool) -> Self {
+        Self {
+            dry_run,
+            cask,
+            snapshot: None,
+            dependents: None,
+        }
+    }
+
+    async fn sync(
+        cache: &Cache,
+        dry_run: bool,
+        cask: bool,
+        quiet: bool,
+    ) -> Result<adopt::InstalledSnapshot> {
+        let _stage = Stage::new("uninstall.snapshot");
+        if quiet || cask {
+            return adopt::sync_installed_state(
+                cache,
+                AdoptOptions {
+                    persist: !dry_run,
+                    formulae: !cask,
+                    casks: true,
+                },
+            )
+            .await;
+        }
+        // The Cellar and Caskroom have independent state files and locks.
+        let casks = adopt::sync_installed_state(
+            cache,
+            AdoptOptions {
+                persist: !dry_run,
+                ..AdoptOptions::casks_only()
+            },
+        );
+        let formulae = adopt::sync_installed_state(
+            cache,
+            AdoptOptions {
+                persist: !dry_run,
+                ..AdoptOptions::formulae_only()
+            },
+        );
+        let (formulae, casks) = tokio::join!(formulae, casks);
+        Ok(adopt::InstalledSnapshot {
+            formulae: formulae?.formulae,
+            ..casks?
+        })
+    }
 }
 
 pub async fn uninstall(
@@ -48,6 +107,7 @@ pub async fn uninstall(
         }
         return Ok(());
     }
+    let mut batch = Batch::new(dry_run, cask);
     let names: Vec<String> = if all {
         #[cfg(target_os = "windows")]
         {
@@ -60,15 +120,12 @@ pub async fn uninstall(
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let snapshot = adopt::sync_installed_state(
-                cache,
-                AdoptOptions {
-                    persist: !dry_run,
-                    ..AdoptOptions::formulae_only()
-                },
-            )
-            .await?;
+            let mut snapshot = Batch::sync(cache, dry_run, false, false).await?;
             let mut names: Vec<String> = snapshot.formulae.keys().cloned().collect();
+            if cask {
+                snapshot.formulae.clear();
+            }
+            batch.snapshot = Some(snapshot);
             names.sort();
             names
         }
@@ -97,7 +154,7 @@ pub async fn uninstall(
         } else {
             String::new()
         };
-        uninstall_impl(cache, name, dry_run, cask, yes, false, &prefix).await?;
+        uninstall_impl(cache, &mut batch, name, yes, false, &prefix).await?;
     }
     clear_current_op();
 
@@ -114,20 +171,29 @@ pub async fn uninstall(
 }
 
 pub async fn uninstall_quiet(cache: &Cache, formula_name: &str, cask: bool) -> Result<()> {
-    uninstall_impl(cache, formula_name, false, cask, true, true, "").await
+    uninstall_impl(
+        cache,
+        &mut Batch::new(false, cask),
+        formula_name,
+        true,
+        true,
+        "",
+    )
+    .await
 }
 
 #[cfg_attr(target_os = "windows", allow(unused_variables, unreachable_code))]
 async fn uninstall_impl(
     cache: &Cache,
+    batch: &mut Batch,
     formula_name: &str,
-    dry_run: bool,
-    cask: bool,
     yes: bool,
     quiet: bool,
     prefix: &str,
 ) -> Result<()> {
     let start = std::time::Instant::now();
+    let dry_run = batch.dry_run;
+    let cask = batch.cask;
 
     #[cfg(target_os = "windows")]
     {
@@ -140,43 +206,48 @@ async fn uninstall_impl(
         return Err(WaxError::NotInstalled(formula_name.to_string()));
     }
 
-    let snapshot = adopt::sync_installed_state(
-        cache,
-        AdoptOptions {
-            persist: !dry_run,
-            formulae: !cask,
-            casks: true,
-        },
-    )
-    .await?;
-    let resolved = adopt::resolve_package(cache, formula_name, &snapshot).await?;
+    let snapshot = match &mut batch.snapshot {
+        Some(snapshot) => snapshot,
+        slot @ None => slot.insert(Batch::sync(cache, dry_run, cask, quiet).await?),
+    };
+    let resolved = adopt::resolve_package(cache, formula_name, snapshot).await?;
     if resolved.kind == PackageKind::Cask {
-        return uninstall_cask(cache, &resolved.name, dry_run, start, quiet).await;
+        uninstall_cask(cache, &resolved.name, dry_run, start, quiet).await?;
+        if !dry_run {
+            // Hooks may change other packages; refresh before the next removal.
+            batch.snapshot = None;
+            batch.dependents = None;
+        }
+        return Ok(());
     }
 
     let package = resolved
         .formula
         .ok_or_else(|| WaxError::NotInstalled(formula_name.to_string()))?;
     let state = InstallState::new()?;
-    let installed_packages = snapshot.formulae;
-
-    let formulae = cache.load_formulae().await?;
-    let dependents: Vec<String> = formulae
-        .iter()
-        .filter(|f| {
-            if let Some(deps) = &f.dependencies {
-                if deps.contains(&formula_name.to_string()) {
-                    return installed_packages.contains_key(&f.name);
+    if !quiet && batch.dependents.is_none() {
+        let _stage = Stage::new("uninstall.dependencies");
+        let mut index = HashMap::<String, Vec<String>>::new();
+        for formula in cache.query_formulae().await? {
+            if snapshot.formulae.contains_key(&formula.name) {
+                for dep in formula.dependencies.into_iter().flatten() {
+                    index.entry(dep).or_default().push(formula.name.clone());
                 }
             }
-            false
-        })
-        .map(|f| f.name.clone())
+        }
+        batch.dependents = Some(index);
+    }
+    let dependents: Vec<_> = batch
+        .dependents
+        .as_ref()
+        .and_then(|deps| deps.get(formula_name))
+        .into_iter()
+        .flatten()
+        .filter(|name| snapshot.formulae.contains_key(*name))
         .collect();
-
-    if !dependents.is_empty() && !quiet {
+    if !dependents.is_empty() {
         println!("{} is a dependency of:", style(formula_name).magenta());
-        for dep in &dependents {
+        for dep in dependents {
             println!("  - {}", dep);
         }
 
@@ -205,7 +276,11 @@ async fn uninstall_impl(
         quiet,
         prefix,
     )
-    .await
+    .await?;
+    if !dry_run {
+        snapshot.formulae.remove(&resolved.name);
+    }
+    Ok(())
 }
 
 async fn uninstall_package_direct(
@@ -273,10 +348,12 @@ async fn uninstall_package_direct(
             style("unlinking...").dim()
         ));
     }
+    let unlink = Stage::new("uninstall.unlink");
     // The entire rack is removed, including files unique to inactive kegs.
     for version in versions {
         remove_symlinks(formula_name, &version, &cellar, false, install_mode).await?;
     }
+    drop(unlink);
 
     if let Some(ref pb) = spinner {
         pb.set_message(format!(
@@ -286,6 +363,7 @@ async fn uninstall_package_direct(
             style("deleting files...").dim()
         ));
     }
+    let delete = Stage::new("uninstall.delete");
     if formula_dir.exists() {
         tokio::fs::remove_dir_all(&formula_dir).await.map_err(|e| {
             crate::error::WaxError::InstallError(format!(
@@ -296,6 +374,8 @@ async fn uninstall_package_direct(
         })?;
     }
 
+    drop(delete);
+    let persist = Stage::new("uninstall.persist");
     state.remove(formula_name).await?;
 
     let lockfile_path = Lockfile::default_path();
@@ -306,6 +386,7 @@ async fn uninstall_package_direct(
             let _ = lockfile.save(&lockfile_path).await;
         }
     }
+    drop(persist);
 
     if let Some(pb) = spinner {
         pb.finish_and_clear();
