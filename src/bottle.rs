@@ -1125,33 +1125,43 @@ impl BottleDownloader {
     ) -> Result<()> {
         use std::process::Command;
 
+        let output = Command::new("otool").arg("-l").arg(path).output()?;
+        if !output.status.success() {
+            // Java class files share the fat Mach-O magic number.
+            debug!("Skipping unrecognized Mach-O: {:?}", path);
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut edit = Command::new("install_name_tool");
+        for (flag, old) in macho_paths(&text) {
+            let new = relocate_homebrew_placeholders(old, prefix, cellar, library, repository);
+            if old != new {
+                edit.arg(flag);
+                if flag != "-id" {
+                    edit.arg(old);
+                }
+                edit.arg(new);
+            }
+        }
+        if edit.get_args().len() == 0 {
+            return Ok(());
+        }
         #[cfg(unix)]
         let _perm_guard = PermissionGuard::new(path);
-
-        let path_str = match path.to_str() {
-            Some(s) => s,
-            None => {
-                debug!("Skipping Mach-O relocation: non-UTF-8 path {:?}", path);
-                return Ok(());
+        // Editing load commands invalidates the signature on Apple Silicon.
+        let mut sign = Command::new("codesign");
+        sign.args(["--force", "--sign", "-"]);
+        for mut command in [edit, sign] {
+            let out = command.arg(path).output()?;
+            if !out.status.success() {
+                return Err(WaxError::InstallError(format!(
+                    "{:?} failed for {:?}: {}",
+                    command.get_program(),
+                    path,
+                    String::from_utf8_lossy(&out.stderr)
+                )));
             }
-        };
-
-        let mut modified = false;
-
-        modified |=
-            relocate_macho_install_name(path_str, path, prefix, cellar, library, repository);
-        modified |= relocate_macho_dylib_paths(path_str, path, prefix, cellar, library, repository);
-        modified |= relocate_macho_rpaths(path_str, path, prefix, cellar, library, repository);
-        // Re-sign with an ad-hoc signature after any modification.
-        // install_name_tool invalidates the code signature on Apple Silicon,
-        // and macOS kills modified unsigned binaries with SIGKILL.
-        if modified {
-            let _ = Command::new("codesign")
-                .args(["--force", "--sign", "-", path_str])
-                .output();
-            debug!("Re-signed Mach-O: {:?}", path);
         }
-
         Ok(())
     }
 }
@@ -1175,49 +1185,34 @@ fn relocate_homebrew_placeholders(
         .replace("@@HOMEBREW_REPOSITORY@@", repository)
 }
 
-fn macho_install_name(output: &str) -> Option<&str> {
-    output
-        .lines()
-        .nth(1)
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-}
-
-fn macho_loaded_libraries(output: &str) -> Vec<&str> {
-    output
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.trim().split_once(" (").map(|(path, _)| path))
-        .filter(|path| !path.is_empty())
-        .collect()
-}
-
-fn macho_rpaths(output: &str) -> Vec<&str> {
-    let mut rpaths = Vec::new();
-    let mut in_rpath = false;
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed == "cmd LC_RPATH" {
-            in_rpath = true;
+fn macho_paths(output: &str) -> Vec<(&str, &str)> {
+    let mut paths = Vec::new();
+    let mut command = "";
+    for line in output.lines().map(str::trim) {
+        if let Some(cmd) = line.strip_prefix("cmd ") {
+            command = cmd;
             continue;
         }
-        if trimmed.starts_with("cmd ") {
-            in_rpath = false;
-        }
-        if in_rpath && trimmed.starts_with("path ") {
-            let path = if let Some(end) = trimmed.find(" (offset") {
-                &trimmed["path ".len()..end]
-            } else {
-                &trimmed["path ".len()..]
-            };
-            let path = path.trim();
-            if !path.is_empty() {
-                rpaths.push(path);
+        let (flag, field) = match command {
+            "LC_ID_DYLIB" => ("-id", "name "),
+            "LC_LOAD_DYLIB"
+            | "LC_LOAD_WEAK_DYLIB"
+            | "LC_REEXPORT_DYLIB"
+            | "LC_LOAD_UPWARD_DYLIB"
+            | "LC_LAZY_LOAD_DYLIB" => ("-change", "name "),
+            "LC_RPATH" => ("-rpath", "path "),
+            _ => continue,
+        };
+        if let Some(value) = line.strip_prefix(field) {
+            let path = value.rsplit_once(" (offset ").map_or(value, |(p, _)| p);
+            // Universal binaries can repeat the same entry in each slice.
+            if path.contains("@@HOMEBREW_") && !paths.contains(&(flag, path)) {
+                paths.push((flag, path));
             }
-            in_rpath = false;
+            command = "";
         }
     }
-    rpaths
+    paths
 }
 
 /// Returns true if the first 4 bytes match any Mach-O magic number.
@@ -1569,147 +1564,6 @@ impl Drop for PermissionGuard {
             let _ = std::fs::set_permissions(&self.path, perms);
         }
     }
-}
-
-fn relocate_macho_install_name(
-    path_str: &str,
-    path: &Path,
-    prefix: &str,
-    cellar: &str,
-    library: &str,
-    repository: &str,
-) -> bool {
-    use std::process::Command;
-    let mut modified = false;
-    if let Ok(output) = Command::new("otool").args(["-D", path_str]).output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            if let Some(install_name) = macho_install_name(&text) {
-                let new_name = relocate_homebrew_placeholders(
-                    install_name,
-                    prefix,
-                    cellar,
-                    library,
-                    repository,
-                );
-                if new_name != install_name {
-                    match Command::new("install_name_tool")
-                        .args(["-id", &new_name, path_str])
-                        .output()
-                    {
-                        Ok(out) if out.status.success() => {
-                            modified = true;
-                            debug!("Relocated Mach-O install name: {:?}", path);
-                        }
-                        Ok(out) => {
-                            debug!(
-                                "install_name_tool -id failed for {:?}: {}",
-                                path,
-                                String::from_utf8_lossy(&out.stderr)
-                            );
-                        }
-                        Err(err) => {
-                            debug!("install_name_tool -id failed for {:?}: {}", path, err);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    modified
-}
-
-fn relocate_macho_dylib_paths(
-    path_str: &str,
-    path: &Path,
-    prefix: &str,
-    cellar: &str,
-    library: &str,
-    repository: &str,
-) -> bool {
-    use std::process::Command;
-    let mut modified = false;
-    if let Ok(output) = Command::new("otool").args(["-L", path_str]).output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for lib_path in macho_loaded_libraries(&text) {
-                if !lib_path.contains("@@HOMEBREW_CELLAR@@")
-                    && !lib_path.contains("@@HOMEBREW_PREFIX@@")
-                    && !lib_path.contains("@@HOMEBREW_LIBRARY@@")
-                    && !lib_path.contains("@@HOMEBREW_REPOSITORY@@")
-                {
-                    continue;
-                }
-
-                let new_path =
-                    relocate_homebrew_placeholders(lib_path, prefix, cellar, library, repository);
-
-                let result = Command::new("install_name_tool")
-                    .args(["-change", lib_path, &new_path, path_str])
-                    .output();
-
-                if let Ok(out) = result {
-                    if !out.status.success() {
-                        debug!(
-                            "install_name_tool -change failed for {:?}: {}",
-                            path,
-                            String::from_utf8_lossy(&out.stderr)
-                        );
-                    } else {
-                        debug!(
-                            "Relocated Mach-O dep {} -> {} in {:?}",
-                            lib_path, new_path, path
-                        );
-                        modified = true;
-                    }
-                }
-            }
-        }
-    }
-    modified
-}
-
-fn relocate_macho_rpaths(
-    path_str: &str,
-    path: &Path,
-    prefix: &str,
-    cellar: &str,
-    library: &str,
-    repository: &str,
-) -> bool {
-    use std::process::Command;
-    let mut modified = false;
-    if let Ok(output) = Command::new("otool").args(["-l", path_str]).output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for rpath in macho_rpaths(&text) {
-                if rpath.contains("@@HOMEBREW_CELLAR@@")
-                    || rpath.contains("@@HOMEBREW_PREFIX@@")
-                    || rpath.contains("@@HOMEBREW_LIBRARY@@")
-                    || rpath.contains("@@HOMEBREW_REPOSITORY@@")
-                {
-                    let new_rpath =
-                        relocate_homebrew_placeholders(rpath, prefix, cellar, library, repository);
-                    let result = Command::new("install_name_tool")
-                        .args(["-rpath", rpath, &new_rpath, path_str])
-                        .output();
-                    if let Ok(out) = result {
-                        if out.status.success() {
-                            debug!("Relocated rpath {} -> {} in {:?}", rpath, new_rpath, path);
-                            modified = true;
-                        } else {
-                            debug!(
-                                "install_name_tool -rpath failed for {:?}: {}",
-                                path,
-                                String::from_utf8_lossy(&out.stderr)
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-    modified
 }
 
 #[cfg(test)]
@@ -2169,34 +2023,20 @@ mod tests {
     }
 
     #[test]
-    fn macho_install_name_parser_skips_header() {
-        let output =
-            "/tmp/libexample.dylib:\n@@HOMEBREW_CELLAR@@/example/1.0/lib/libexample.dylib\n";
-
+    fn macho_paths_group_unique_edits_across_slices() {
+        let slice =
+            "cmd LC_ID_DYLIB\n cmdsize 64\n name @@HOMEBREW_CELLAR@@/lib.dylib (offset 24)\n\
+                     cmd LC_LOAD_DYLIB\n name /usr/lib/libSystem.B.dylib (offset 24)\n\
+                     cmd LC_LOAD_WEAK_DYLIB\n name @@HOMEBREW_PREFIX@@/a b.dylib (offset 24)\n\
+                     cmd LC_RPATH\n path @@HOMEBREW_PREFIX@@/lib (offset 12)\n";
         assert_eq!(
-            macho_install_name(output),
-            Some("@@HOMEBREW_CELLAR@@/example/1.0/lib/libexample.dylib")
-        );
-    }
-
-    #[test]
-    fn macho_load_parser_extracts_only_library_paths() {
-        let output = "/tmp/tool:\n\t@@HOMEBREW_PREFIX@@/opt/zstd/lib/libzstd.1.dylib (compatibility version 1.0.0, current version 1.5.7)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)\n";
-
-        assert_eq!(
-            macho_loaded_libraries(output),
+            macho_paths(&slice.repeat(2)),
             vec![
-                "@@HOMEBREW_PREFIX@@/opt/zstd/lib/libzstd.1.dylib",
-                "/usr/lib/libSystem.B.dylib"
+                ("-id", "@@HOMEBREW_CELLAR@@/lib.dylib"),
+                ("-change", "@@HOMEBREW_PREFIX@@/a b.dylib"),
+                ("-rpath", "@@HOMEBREW_PREFIX@@/lib"),
             ]
         );
-    }
-
-    #[test]
-    fn macho_rpath_parser_extracts_lc_rpath_paths() {
-        let output = "Load command 12\n          cmd LC_RPATH\n      cmdsize 48\n         path @@HOMEBREW_PREFIX@@/lib (offset 12)\nLoad command 13\n          cmd LC_LOAD_DYLIB\n";
-
-        assert_eq!(macho_rpaths(output), vec!["@@HOMEBREW_PREFIX@@/lib"]);
     }
 
     #[test]
