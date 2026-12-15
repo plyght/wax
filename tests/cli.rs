@@ -1160,6 +1160,95 @@ fn single_formula_upgrade_does_not_reinstall_dependents() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn named_upgrade_fetches_only_the_selected_tap() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let cache = home.join(".wax/cache");
+    let tap = home.join("tinycast-tap");
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(home.join(".local/wax/Cellar/mole/1.77.0")).unwrap();
+    fs::write(cache.join("formulae.json"), r#"[{"name":"mole","full_name":"mole","homepage":"","versions":{"stable":"1.77.0","bottle":false}}]"#).unwrap();
+    fs::write(cache.join("casks.json"), "[]").unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    fs::write(
+        cache.join("metadata.json"),
+        serde_json::json!({"last_updated":now,"formula_count":1,"cask_count":0}).to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(tap.join("Formula")).unwrap();
+    fs::write(
+        tap.join("Formula/example.rb"),
+        r#"class Example < Formula
+  url "https://example.invalid/example-1.0.tar.gz"
+  version "1.0"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  def install
+    bin.install "example"
+  end
+end
+"#,
+    )
+    .unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["remote", "add", "origin", "../missing.git"],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&tap)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    fs::write(
+        home.join(".wax/taps.json"),
+        serde_json::json!({
+            "abue-ammar/tinycast": {"full_name":"abue-ammar/tinycast", "path":tap,
+                "kind":{"GitHub":{"user":"abue-ammar","repo":"tinycast"}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let trace = home.join("git.log");
+    let run = |package: &str| {
+        wax_with_home(&home)
+            .current_dir(&home)
+            .env("WAX_CACHE_DIR", &cache)
+            .env("CI", "1")
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_TRACE", &trace)
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .args(["upgrade", package])
+            .output()
+            .unwrap()
+    };
+    let out = run("mole");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout)
+                .contains("mole is already on the latest version"),
+        "{out:?}"
+    );
+    assert!(!fs::read_to_string(&trace)
+        .unwrap_or_default()
+        .contains("git fetch"));
+    for name in ["example", "abue-ammar/tinycast/tinycast"] {
+        let out = run(name);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("Failed to fetch tap updates"),
+            "{out:?}"
+        );
+    }
+    assert!(fs::read_to_string(trace).unwrap().contains("git fetch"));
+}
+
 // ── list / tap list work offline ─────────────────────────────────────────────
 
 #[test]

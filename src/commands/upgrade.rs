@@ -91,21 +91,22 @@ pub async fn upgrade(
     let start = std::time::Instant::now();
 
     cache.ensure_fresh().await?;
-    if !dry_run {
-        refresh_taps(cache).await?;
-    }
-
     if packages.is_empty() {
+        if !dry_run {
+            refresh_taps(cache, packages, |_| false).await?;
+        }
         upgrade_all(cache, dry_run, ask, start, scope).await
     } else {
         let installed_casks = adopt::sync_installed_state(cache, AdoptOptions::casks_only())
             .await?
             .casks;
+        let is_cask = |name: &str| name != "wax" && installed_casks.contains_key(name);
+        if !dry_run {
+            refresh_taps(cache, packages, is_cask).await?;
+        }
         if ask && !dry_run {
             for package in packages {
-                if package == "wax" {
-                    upgrade_single(cache, package, true).await?;
-                } else if installed_casks.contains_key(package) {
+                if is_cask(package) {
                     upgrade_cask_single(cache, package, true).await?;
                 } else {
                     upgrade_single(cache, package, true).await?;
@@ -119,9 +120,7 @@ pub async fn upgrade(
         }
         let mut failed_names = Vec::new();
         for package in packages {
-            if let Err(e) = if package == "wax" {
-                upgrade_single(cache, package, dry_run).await
-            } else if installed_casks.contains_key(package) {
+            if let Err(e) = if is_cask(package) {
                 upgrade_cask_single(cache, package, dry_run).await
             } else {
                 upgrade_single(cache, package, dry_run).await
@@ -147,15 +146,53 @@ pub async fn upgrade(
     }
 }
 
-async fn refresh_taps(cache: &Cache) -> Result<()> {
+async fn refresh_taps(
+    cache: &Cache,
+    packages: &[String],
+    is_cask: impl Fn(&str) -> bool,
+) -> Result<()> {
     let mut tap_manager = TapManager::new()?;
     tap_manager.load().await?;
-    let taps = tap_manager
+    let mut taps = tap_manager
         .list_taps()
         .iter()
         .map(|tap| tap.full_name.clone())
         .collect::<Vec<_>>();
 
+    if !packages.is_empty() && !taps.is_empty() {
+        // Resolve short names in the same core-first order as the upgrade itself.
+        let mut selected = HashSet::new();
+        let mut formulae = HashSet::new();
+        let mut casks = HashSet::new();
+        for name in packages {
+            if let Some((tap, _)) = name.rsplit_once('/') {
+                selected.insert(tap.to_owned());
+            } else if is_cask(name) {
+                casks.insert(name.as_str());
+            } else {
+                formulae.insert(name.as_str());
+            }
+        }
+        if !formulae.is_empty() {
+            for f in cache.load_all_formulae().await? {
+                if formulae.remove(f.name.as_str()) {
+                    if let Some((tap, _)) = f.full_name.rsplit_once('/') {
+                        selected.insert(tap.to_owned());
+                    }
+                }
+            }
+        }
+        if !casks.is_empty() {
+            for c in cache.load_all_casks().await? {
+                if casks.remove(c.token.as_str()) {
+                    if let Some((tap, _)) = c.full_token.rsplit_once('/') {
+                        selected.insert(tap.to_owned());
+                    }
+                }
+            }
+        }
+        taps.retain(|tap| selected.contains(tap));
+    }
     if taps.is_empty() {
         return Ok(());
     }
