@@ -6,7 +6,7 @@
 
 **Fast, Homebrew-compatible package manager — instant search, parallel installs.**
 
-A fast, modern package manager that leverages Homebrew's ecosystem without the overhead. Built in Rust for speed and reliability, wax provides 16-20x faster search operations and parallel installation workflows while maintaining full compatibility with Homebrew formulae and bottles.
+Wax searches a local index of Homebrew formulae and casks, downloads bottles in parallel, and supports third-party taps. See [Performance](#performance) for measured command times.
 
 ## Quick Start
 
@@ -28,11 +28,11 @@ Windows one-liner, Cargo, and source builds are covered in [Installation](#insta
 
 ## Overview
 
-Wax reimagines package management by replacing Homebrew's git-based tap system with direct JSON API access and parallel async operations. It reads from the same bottle CDN and formula definitions but executes operations through a compiled binary with modern concurrency primitives. The result is a package manager that feels instant for read operations and maximizes throughput for installations.
+Wax reads Homebrew's JSON API for the core catalog. It checks local tap files for changes without starting Git when the index is current. Automatic installs and upgrades reuse successful tap fetches for an hour. Run `wax tap update <user/repo>` to refresh a tap sooner.
 
 ## Features
 
-- **Lightning-Fast Queries**: Search and info commands execute in <100ms (16-20x faster than Homebrew)
+- **Local queries**: Search formulae and casks from the same index snapshot
 - **Intelligent Auto-Detection**: Automatically detects formulae vs casks - no need to specify `--cask` flags
 - **Parallel Operations**: Concurrent downloads with individual progress tracking for each package
 - **Full Cask Support**: Install, uninstall, upgrade, and manage GUI applications seamlessly
@@ -325,19 +325,33 @@ Requires Rust 1.70+. Key dependencies:
 
 ## Performance
 
-Benchmarked against Homebrew on macOS (Apple Silicon):
+These are end-to-end command times on Apple Silicon, comparing **Wax v0.20.33** with a release build of `d2bc581`. Each cell shows the median in milliseconds and the range across five alternating runs per build, after one warmup. The benchmark checks that both binaries produce equivalent output.
 
-| Operation | Homebrew | Wax | Speedup |
-|-----------|----------|-----|---------|
-| Search    | 1.41s    | 0.09s | 16x |
-| Info      | 1.49s    | 0.08s | 20x |
-| Install   | 2.39s    | 0.55s | 4.3x |
-| Update (warm) | 0.85s | 0.15s | 5.7x |
-| Update (cold) | 13.2s | 1.0s | 13.2x |
+| Command | v0.20.33 (ms) | Optimized (ms) |
+|---|---:|---:|
+| `search mole` | 145.5 (140.9–157.1) | 36.6 (36.2–39.4) |
+| `search example` (tap) | 148.6 (143.0–157.2) | 37.5 (36.4–40.1) |
+| `info mole` | 88.6 (85.2–96.5) | 36.6 (35.6–37.6) |
+| `upgrade --dry-run mole` | 91.9 (85.5–95.8) | 31.7 (30.8–32.2) |
+| `install --user --dry-run nginx` | 145.2 (138.9–157.3) | 35.7 (34.2–37.0) |
+| `deps nginx --tree` | 87.9 (85.9–92.5) | 39.4 (36.2–41.1) |
+| `uses pcre2` | 90.1 (85.8–91.8) | 37.5 (35.8–39.4) |
+| `tap list` | 8.4 (7.9–8.8) | 8.3 (8.2–8.9) |
+| `list` (100 new kegs) | 703.7 (699.5–736.6) | 19.8 (18.0–21.0) |
+| `provenance inspect git` (100 records) | 2133.5 (2051.2–2204.5) | 39.2 (31.5–49.0) |
 
-**Note**: Warm cache updates use HTTP conditional requests (ETag/If-Modified-Since) for instant responses. Cold cache updates use gzip/brotli compression for efficient downloads.
+The [offline benchmark](benchmark-local.py) copies the local catalog into two temporary homes and creates seven small Git taps in each. It blocks network access. `list` starts without saved installation records on every run. Installation and upgrade times above cover planning only.
 
-See `docs/comparison.md` for detailed methodology and analysis.
+In a separate live download test, `wax install --user --no-script tree` took **3.28 s** (3.22–4.58 s) on v0.20.33 and **2.51 s** (2.43–2.62 s) on `d2bc581`. Each build installed `tree` 2.3.2 five times in fresh user directories with no taps. Both produced identical executable bytes. Network and CDN latency affect these results.
+
+To compare your installed Wax with a checkout on macOS, use Xcode Command Line Tools and a populated Wax cache. Save the baseline outside `target` before rebuilding:
+
+```sh
+baseline=$(mktemp -d)
+cp "$(command -v wax)" "$baseline/wax"
+cargo build --release --locked
+python3 benchmark-local.py "$baseline/wax" target/release/wax
+```
 
 ## Limitations
 
