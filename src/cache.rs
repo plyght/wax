@@ -697,6 +697,7 @@ impl Cache {
         Ok(cask)
     }
 
+    #[cfg(target_os = "macos")]
     #[instrument(skip(self))]
     pub async fn fetch_cask_details(&self, cask_name: &str) -> Result<CaskDetails> {
         let casks = self.load_all_casks().await?;
