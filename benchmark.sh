@@ -11,6 +11,7 @@ set -euo pipefail
 WAX="$(command -v wax 2>/dev/null || echo ./target/release/wax)"
 BREW="$(command -v brew 2>/dev/null || echo brew)"
 RUNS=3
+QUERIES_ONLY=0
 WITH_INSTALLS=0
 DOWNLOAD_PROBE=1
 CURL_CONNECT_TIMEOUT=10
@@ -23,6 +24,7 @@ usage() {
 Usage: bash benchmark.sh [OPTIONS]
 
 Options:
+  --queries-only        Compare warm search, info and dependencies without running update or install.
   --with-installs       Run destructive install benchmarks.
   --runs N              Number of runs per benchmark (default: 3).
   --wax PATH            wax binary to benchmark (default: PATH wax or ./target/release/wax).
@@ -39,6 +41,10 @@ die() { echo -e "${RED}error: $*${NC}" >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --queries-only)
+            QUERIES_ONLY=1
+            shift
+            ;;
         --with-installs|--installs)
             WITH_INSTALLS=1
             shift
@@ -82,6 +88,56 @@ done
 [ -x "$WAX" ] || die "wax not found at $WAX - set --wax /path/to/wax or build with 'cargo build --release'"
 command -v "$BREW" &>/dev/null || die "brew not found - install Homebrew/Linuxbrew first"
 command -v awk &>/dev/null || die "awk required for float math"
+
+if [[ $QUERIES_ONLY == 1 ]]; then
+    [[ $WITH_INSTALLS == 0 ]] || die "--queries-only conflicts with --with-installs"
+    export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ENV_HINTS=1
+    export LC_ALL=C
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    TIMEFORMAT='%3R'
+    "$WAX" --version
+    "$BREW" --version
+    echo "Median [min, max] in seconds, $RUNS runs per tool after warmup"
+    for query in 'search nginx' 'info nginx' 'deps --tree nginx'; do
+        read -ra args <<< "$query"
+        for ((i=0; i<=RUNS; i++)); do
+            order=(brew wax)
+            if ((i % 2)); then order=(wax brew); fi
+            for tool in "${order[@]}"; do
+                bin=$BREW
+                if [[ $tool == wax ]]; then bin=$WAX; fi
+                { time "$bin" "${args[@]}" >"$tmp/out" 2>"$tmp/err" </dev/null; } 2>"$tmp/time" || {
+                    cat "$tmp/err" >&2; die "$tool $query failed"
+                }
+                if [[ -s $tmp/err ]]; then cat "$tmp/err" >&2; die "$tool $query emitted diagnostics"; fi
+                grep -qw nginx "$tmp/out" || die "$tool $query did not return nginx"
+                case "$query" in
+                    info*)
+                        version=$(awk '/nginx/ {for(j=1;j<=NF;j++) if ($j ~ /^[0-9]+\.[0-9]+/) {print $j; exit}}' "$tmp/out")
+                        [[ -n $version && $version == "${expected_version:-$version}" ]] || die "nginx versions differ or are missing"
+                        expected_version=$version ;;
+                    deps*)
+                        sed 's/^[^a-zA-Z0-9]*//' "$tmp/out" | sed '/^$/d' | sort >"$tmp/current"
+                        grep -qx pcre2 "$tmp/current" || die "missing nginx dependency"
+                        if [[ ! -f $tmp/deps ]]; then cp "$tmp/current" "$tmp/deps"; fi
+                        cmp -s "$tmp/current" "$tmp/deps" || die "nginx dependency sets differ" ;;
+                esac
+                if ((i > 0)); then cat "$tmp/time" >>"$tmp/$tool"; fi
+            done
+        done
+        for tool in brew wax; do
+            sort -n "$tmp/$tool" | awk -v label="$tool $query" -v n="$RUNS" '
+                { t[NR]=$1 }
+                END {
+                    if (NR != n || t[1] <= 0) exit 1
+                    printf "%-24s %.3f [%.3f, %.3f]\n", label, (t[int((n+1)/2)]+t[int((n+2)/2)])/2, t[1], t[n]
+                }'
+            : >"$tmp/$tool"
+        done
+    done
+    exit 0
+fi
 
 # ---------- helpers -----------------------------------------------------------
 

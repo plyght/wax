@@ -325,33 +325,24 @@ Requires Rust 1.70+. Key dependencies:
 
 ## Performance
 
-These are end-to-end command times on Apple Silicon, comparing **Wax v0.20.33** with a release build of `d2bc581`. Each cell shows the median in milliseconds and the range across five alternating runs per build, after one warmup. The benchmark checks that both binaries produce equivalent output.
+Wax returned these three warm-cache queries **8.8× to 12.5× faster than Homebrew** on an Apple M5 Pro running macOS 27.0. Times include process startup and output. Each cell shows the median and the full range in milliseconds.
 
-| Command | v0.20.33 (ms) | Optimized (ms) |
-|---|---:|---:|
-| `search mole` | 145.5 (140.9–157.1) | 36.6 (36.2–39.4) |
-| `search example` (tap) | 148.6 (143.0–157.2) | 37.5 (36.4–40.1) |
-| `info mole` | 88.6 (85.2–96.5) | 36.6 (35.6–37.6) |
-| `upgrade --dry-run mole` | 91.9 (85.5–95.8) | 31.7 (30.8–32.2) |
-| `install --user --dry-run nginx` | 145.2 (138.9–157.3) | 35.7 (34.2–37.0) |
-| `deps nginx --tree` | 87.9 (85.9–92.5) | 39.4 (36.2–41.1) |
-| `uses pcre2` | 90.1 (85.8–91.8) | 37.5 (35.8–39.4) |
-| `tap list` | 8.4 (7.9–8.8) | 8.3 (8.2–8.9) |
-| `list` (100 new kegs) | 703.7 (699.5–736.6) | 19.8 (18.0–21.0) |
-| `provenance inspect git` (100 records) | 2133.5 (2051.2–2204.5) | 39.2 (31.5–49.0) |
+| Command | Homebrew (ms) | Wax (ms) | Speedup |
+|---|---:|---:|---:|
+| `search nginx` | 365 (340–391) | 37 (36–41) | 9.9× |
+| `info nginx` | 463 (368–487) | 37 (35–39) | 12.5× |
+| `deps --tree nginx` | 317 (307–326) | 36 (35–39) | 8.8× |
 
-The [offline benchmark](benchmark-local.py) copies the local catalog into two temporary homes and creates seven small Git taps in each. It blocks network access. `list` starts without saved installation records on every run. Installation and upgrade times above cover planning only.
+We ran Homebrew `7.0.14-78-g2595f4b` and Wax `d2bc581` (release build) nine times each, alternating order after one warmup. Network access was blocked during measurement. Both found nginx, reported version 1.31.11 and listed the same dependencies. Wax also searches descriptions, while Homebrew prints more detail for `info`. These timings cover queries only, not installs or updates.
 
-In a separate live download test, `wax install --user --no-script tree` took **3.28 s** (3.22–4.58 s) on v0.20.33 and **2.51 s** (2.43–2.62 s) on `d2bc581`. Each build installed `tree` 2.3.2 five times in fresh user directories with no taps. Both produced identical executable bytes. Network and CDN latency affect these results.
-
-To compare your installed Wax with a checkout on macOS, use Xcode Command Line Tools and a populated Wax cache. Save the baseline outside `target` before rebuilding:
+To compare the tools with populated caches, run:
 
 ```sh
-baseline=$(mktemp -d)
-cp "$(command -v wax)" "$baseline/wax"
 cargo build --release --locked
-python3 benchmark-local.py "$baseline/wax" target/release/wax
+bash benchmark.sh --queries-only --runs 9 --wax ./target/release/wax
 ```
+
+The [comparison script](benchmark.sh) checks results and disables Homebrew analytics and auto-updates. For older install and update measurements, see [historical comparisons](docs/comparison.md). To compare two Wax builds, use [benchmark-local.py](benchmark-local.py).
 
 ## Limitations
 
