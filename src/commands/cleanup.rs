@@ -1,6 +1,6 @@
 use crate::adopt;
 use crate::error::Result;
-use crate::version::sort_versions;
+use crate::install::keg_versions;
 use console::style;
 
 pub async fn cleanup(dry_run: bool) -> Result<()> {
@@ -17,27 +17,18 @@ pub async fn cleanup(dry_run: bool) -> Result<()> {
             continue;
         }
 
-        let mut versions = Vec::new();
-        if let Ok(mut entries) = tokio::fs::read_dir(&pkg_dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                if let Ok(file_type) = entry.file_type().await {
-                    if file_type.is_dir() {
-                        versions.push(entry.file_name().to_string_lossy().to_string());
-                    }
-                }
-            }
-        } else {
-            continue;
-        }
+        let versions = keg_versions(&pkg_dir).await?;
 
         if versions.len() <= 1 {
             continue;
         }
 
-        sort_versions(&mut versions);
         let old_versions = &versions[..versions.len() - 1];
 
         for old_ver in old_versions {
+            if old_ver == &pkg.version {
+                continue;
+            }
             let old_path = pkg_dir.join(old_ver);
             let size = dir_size(&old_path);
 
