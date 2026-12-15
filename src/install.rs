@@ -318,6 +318,7 @@ impl InstallState {
         if !cellar.exists() {
             return Ok(packages);
         }
+        let mut platform = None;
         let mut entries = fs::read_dir(cellar).await?;
         while let Some(entry) = entries.next_entry().await? {
             if !entry.file_type().await?.is_dir() {
@@ -334,7 +335,7 @@ impl InstallState {
                 .unwrap_or_else(|| InstalledPackage {
                     name: name.clone(),
                     version,
-                    platform: detect_platform(),
+                    platform: platform.get_or_insert_with(detect_platform).clone(),
                     install_date: 0,
                     install_mode: mode,
                     from_source: false,

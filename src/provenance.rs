@@ -345,9 +345,12 @@ async fn origin(entry: &Path, resolved: Option<&Path>, hops: &[LinkHop]) -> Orig
     if let Ok(state) = InstallState::new() {
         match state.load().await {
             Ok(packages) => {
-                for package in packages.values() {
+                for mode in [InstallMode::User, InstallMode::Global] {
+                    if !packages.values().any(|p| p.install_mode == mode) {
+                        continue;
+                    }
                     // InstallMode::prefix calls brew; observation must never execute it.
-                    let roots = match package.install_mode {
+                    let roots = match mode {
                         InstallMode::User => home
                             .iter()
                             .map(|h| h.join(".local/wax/Cellar"))
@@ -376,20 +379,22 @@ async fn origin(entry: &Path, resolved: Option<&Path>, hops: &[LinkHop]) -> Orig
                             continue;
                         };
                         let mut components = relative.components();
-                        if components
-                            .next()
-                            .is_some_and(|c| c.as_os_str() == package.name.as_str())
-                            && components
-                                .next()
-                                .is_some_and(|c| c.as_os_str() == package.version.as_str())
-                        {
+                        let (Some(name), Some(version)) = (components.next(), components.next())
+                        else {
+                            continue;
+                        };
+                        for package in packages.values().filter(|p| {
+                            p.install_mode == mode
+                                && name.as_os_str() == p.name.as_str()
+                                && version.as_os_str() == p.version.as_str()
+                        }) {
                             wax.push(Origin {
-                            manager: Manager::Wax,
-                            package: Some(package.name.clone()),
-                            version: Some(package.version.clone()),
-                            receipt: dirs::wax_dir().ok().map(|p| p.join("installed.json")),
-                            evidence: "installed.json and actual Cellar package/version agree; file bytes not verified".into(),
-                        });
+                                manager: Manager::Wax,
+                                package: Some(package.name.clone()),
+                                version: Some(package.version.clone()),
+                                receipt: dirs::wax_dir().ok().map(|p| p.join("installed.json")),
+                                evidence: "installed.json and actual Cellar package/version agree; file bytes not verified".into(),
+                            });
                         }
                     }
                 }
