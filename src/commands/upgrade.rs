@@ -93,7 +93,7 @@ pub async fn upgrade(
     cache.ensure_fresh().await?;
     if packages.is_empty() {
         if !dry_run {
-            refresh_taps(cache, packages, |_| false).await?;
+            refresh_taps(cache, packages, |_| false, &[]).await?;
         }
         upgrade_all(cache, dry_run, ask, start, scope).await
     } else {
@@ -101,15 +101,23 @@ pub async fn upgrade(
             .await?
             .casks;
         let is_cask = |name: &str| name != "wax" && installed_casks.contains_key(name);
+        let core = if packages
+            .iter()
+            .any(|name| !is_cask(name) && !name.contains('/'))
+        {
+            cache.load_formulae().await?
+        } else {
+            Vec::new()
+        };
         if !dry_run {
-            refresh_taps(cache, packages, is_cask).await?;
+            refresh_taps(cache, packages, is_cask, &core).await?;
         }
         if ask && !dry_run {
             for package in packages {
                 if is_cask(package) {
                     upgrade_cask_single(cache, package, true).await?;
                 } else {
-                    upgrade_single(cache, package, true).await?;
+                    upgrade_single(cache, package, true, &core).await?;
                 }
             }
             let proceed = confirm_prompt("Proceed with upgrade?")?;
@@ -123,7 +131,7 @@ pub async fn upgrade(
             if let Err(e) = if is_cask(package) {
                 upgrade_cask_single(cache, package, dry_run).await
             } else {
-                upgrade_single(cache, package, dry_run).await
+                upgrade_single(cache, package, dry_run, &core).await
             } {
                 eprintln!(
                     "{} {} failed: {}",
@@ -150,6 +158,7 @@ async fn refresh_taps(
     cache: &Cache,
     packages: &[String],
     is_cask: impl Fn(&str) -> bool,
+    core: &[crate::api::Formula],
 ) -> Result<()> {
     let mut tap_manager = TapManager::new()?;
     tap_manager.load().await?;
@@ -169,7 +178,7 @@ async fn refresh_taps(
                 selected.insert(tap.to_owned());
             } else if is_cask(name) {
                 casks.insert(name.as_str());
-            } else {
+            } else if !core.iter().any(|f| f.name == *name) {
                 formulae.insert(name.as_str());
             }
         }
@@ -205,7 +214,7 @@ async fn refresh_taps(
         set.spawn(async move {
             let mut tm = TapManager::new()?;
             tm.load().await?;
-            cache.update_tap(&mut tm, &tap).await?;
+            cache.update_tap_if_stale(&mut tm, &tap).await?;
             Ok::<_, WaxError>(())
         });
     }
@@ -999,7 +1008,12 @@ async fn upgrade_outdated(
     Ok(())
 }
 
-async fn upgrade_single(cache: &Cache, formula_name: &str, dry_run: bool) -> Result<()> {
+async fn upgrade_single(
+    cache: &Cache,
+    formula_name: &str,
+    dry_run: bool,
+    core: &[crate::api::Formula],
+) -> Result<()> {
     let state = InstallState::new()?;
     state.sync_from_cellar().await?;
     let installed_packages = state.load().await?;
@@ -1045,7 +1059,15 @@ async fn upgrade_single(cache: &Cache, formula_name: &str, dry_run: bool) -> Res
         }
     };
 
-    upgrade_resolved_formula(cache, formula_name, installed_name, &installed, dry_run).await
+    upgrade_resolved_formula(
+        cache,
+        formula_name,
+        installed_name,
+        &installed,
+        dry_run,
+        core,
+    )
+    .await
 }
 
 async fn upgrade_resolved_formula(
@@ -1054,6 +1076,7 @@ async fn upgrade_resolved_formula(
     installed_name: &str,
     installed: &crate::install::InstalledPackage,
     dry_run: bool,
+    core: &[crate::api::Formula],
 ) -> Result<()> {
     if installed.pinned {
         println!(
@@ -1065,11 +1088,16 @@ async fn upgrade_resolved_formula(
         return Ok(());
     }
 
-    let formulae = cache.load_all_formulae().await?;
-    let formula = formulae
-        .iter()
-        .find(|f| f.name == formula_name || f.full_name == formula_name)
-        .ok_or_else(|| WaxError::FormulaNotFound(formula_name.to_string()))?;
+    let formulae;
+    let formula = if let Some(formula) = core.iter().find(|f| f.name == formula_name) {
+        formula
+    } else {
+        formulae = cache.load_all_formulae().await?;
+        formulae
+            .iter()
+            .find(|f| f.name == formula_name || f.full_name == formula_name)
+            .ok_or_else(|| WaxError::FormulaNotFound(formula_name.to_string()))?
+    };
 
     let latest_version = formula.full_version();
     let installed_version = &installed.version;
@@ -1157,7 +1185,7 @@ async fn upgrade_cask_single(cache: &Cache, cask_name: &str, dry_run: bool) -> R
         return Ok(());
     }
 
-    let cask_details = cache.fetch_cask_details(lookup).await?;
+    let cask_details = cache.fetch_cask_details_from_index(&casks, lookup).await?;
 
     let latest_version = &cask_details.version;
 
@@ -1339,8 +1367,7 @@ pub async fn get_outdated_packages_scoped(
             .casks
     };
 
-    let formulae = cache.load_all_formulae().await?;
-    let casks = cache.load_all_casks().await?;
+    let (formulae, casks) = cache.load_formulae_and_casks().await?;
     let formula_index: HashMap<_, _> = formulae.iter().map(|f| (f.name.as_str(), f)).collect();
     let cask_index: HashMap<_, _> = casks
         .iter()
@@ -1407,7 +1434,10 @@ pub async fn get_outdated_packages_scoped(
             if is_same_or_newer(&installed.version, &cask.version) {
                 continue;
             }
-            if let Ok(details) = cache.fetch_cask_details(&cask.token).await {
+            if let Ok(details) = cache
+                .fetch_cask_details_from_index(&casks, &cask.token)
+                .await
+            {
                 if !is_same_or_newer(&installed.version, &details.version) {
                     outdated.push(OutdatedPackage {
                         name: name.clone(),

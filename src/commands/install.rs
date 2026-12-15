@@ -995,9 +995,9 @@ async fn ensure_install_taps(
         };
         if should_update_tap(updated_taps.contains(&tap_name), added_during_install) {
             if !quiet {
-                println!("updating tap {}", style(&tap_name).cyan());
+                println!("checking tap {}", style(&tap_name).cyan());
             }
-            cache.update_tap(tap_manager, &tap_name).await?;
+            cache.update_tap_if_stale(tap_manager, &tap_name).await?;
         }
         updated_taps.insert(tap_name);
     }
@@ -1068,8 +1068,7 @@ pub(crate) async fn install_impl(
         ensure_install_taps(cache, &mut tap_manager, package_names, quiet).await?;
     }
 
-    let mut formulae = cache.load_all_formulae().await?;
-    let all_casks = cache.load_all_casks().await?;
+    let (mut formulae, all_casks) = cache.load_formulae_and_casks().await?;
     let migrated: Vec<String> = package_names
         .iter()
         .map(|name| {

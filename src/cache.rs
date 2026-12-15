@@ -416,13 +416,59 @@ impl Cache {
     /// Keep the previous snapshot on fetch/index failure. Serialize git mutation
     /// and snapshot publication with readers and other updates of this tap.
     pub async fn update_tap(&self, manager: &mut TapManager, spec: &str) -> Result<()> {
+        self.refresh_tap(manager, spec, true).await
+    }
+
+    pub async fn update_tap_if_stale(&self, manager: &mut TapManager, spec: &str) -> Result<()> {
+        self.refresh_tap(manager, spec, false).await
+    }
+
+    async fn refresh_tap(&self, manager: &mut TapManager, spec: &str, force: bool) -> Result<()> {
+        use crate::tap::TapKind;
+        const FETCH_COOLDOWN: Duration = Duration::from_secs(3600);
+
         let tap = manager.get_tap(spec)?;
         let store = TapIndexStore::new(&self.cache_dir, &tap.full_name);
         let _lock = store.lock().await?;
+        // Keep fetch time with the clone, independent of snapshot reads and rebuilds.
+        let git = tap.path.join(".git");
+        let track_fetch =
+            matches!(tap.kind, TapKind::GitHub { .. } | TapKind::Git { .. }) && !git.is_file();
+        let stamp = git.join("wax-last-fetch");
+        if track_fetch {
+            if !git.join("HEAD").is_file() {
+                return Err(WaxError::TapError(format!(
+                    "Missing Git checkout for tap {}: {}",
+                    tap.full_name,
+                    tap.path.display()
+                )));
+            }
+            if !force
+                && git.join("index").is_file()
+                && fs::metadata(&stamp)
+                    .await
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|time| time.elapsed().ok())
+                    .is_some_and(|age| age < FETCH_COOLDOWN)
+            {
+                return Ok(());
+            }
+            // A failed forced update must leave the next implicit attempt eligible.
+            match fs::remove_file(&stamp).await {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
         manager.update_tap(&tap.full_name).await?;
         store.refresh(&tap).await?;
         clear_formulae_index_cache();
         clear_casks_index_cache();
+        if track_fetch {
+            if let Err(error) = fs::write(stamp, []).await {
+                debug!("Cannot record fetch for {}: {}", tap.full_name, error);
+            }
+        }
         Ok(())
     }
 
@@ -437,7 +483,7 @@ impl Cache {
                 indexes.push((tap.clone(), store.load(tap).await?));
                 continue;
             };
-            let index = match store.refresh(tap).await {
+            let index = match store.read_current(tap).await {
                 Ok(index) => Some(index),
                 Err(error) => {
                     let previous = store.load(tap).await?;
@@ -655,6 +701,23 @@ impl Cache {
     pub async fn fetch_cask_details(&self, cask_name: &str) -> Result<CaskDetails> {
         let casks = self.load_all_casks().await?;
         self.fetch_cask_details_from_index(&casks, cask_name).await
+    }
+
+    pub async fn load_formulae_and_casks(&self) -> Result<(Vec<Formula>, Vec<Cask>)> {
+        let mut manager = TapManager::new()?;
+        manager.load().await?;
+        let mut formulae = self.load_formulae().await?;
+        let mut casks = self.load_casks().await?;
+        for (tap, index) in self.load_tap_indexes(&manager).await? {
+            if let Some(index) = index {
+                formulae.extend(index.formulae());
+                casks.extend(index.casks());
+            } else {
+                formulae.extend(manager.load_formulae_from_tap(&tap).await?);
+                casks.extend(manager.load_casks_from_tap(&tap).await?);
+            }
+        }
+        Ok((formulae, casks))
     }
 
     pub async fn load_all_casks(&self) -> Result<Vec<Cask>> {

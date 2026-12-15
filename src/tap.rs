@@ -799,7 +799,7 @@ end
         };
         let cache = crate::cache::Cache::for_test(tmp.path().join("cache"));
         cache
-            .update_tap(&mut manager, &tap.full_name)
+            .update_tap_if_stale(&mut manager, &tap.full_name)
             .await
             .unwrap();
         let before = snapshot_bytes(&cache).await;
@@ -831,10 +831,25 @@ end
                 "changed",
             ],
         );
+        let stamp = checkout.join(".git/wax-last-fetch");
+        let fetch_head = checkout.join(".git/FETCH_HEAD");
+        let fetched = fs::metadata(&stamp).await.unwrap().modified().unwrap();
+        fs::remove_file(&fetch_head).await.unwrap();
+        cache
+            .update_tap_if_stale(&mut manager, &tap.full_name)
+            .await
+            .unwrap();
+        assert!(!fetch_head.exists());
+        assert_eq!(
+            fs::metadata(&stamp).await.unwrap().modified().unwrap(),
+            fetched
+        );
+        assert_eq!(snapshot_bytes(&cache).await, before);
         cache
             .update_tap(&mut manager, &tap.full_name)
             .await
             .unwrap();
+        assert!(fetch_head.exists());
         let changed = snapshot_bytes(&cache).await;
         assert_ne!(changed, before);
         assert_eq!(
@@ -843,6 +858,28 @@ end
                 .stable,
             "2.0"
         );
+        let hour = std::time::Duration::from_secs(3600);
+        for stale in [fetched - hour, fetched + hour] {
+            std::fs::File::options()
+                .write(true)
+                .open(&stamp)
+                .unwrap()
+                .set_modified(stale)
+                .unwrap();
+            fs::remove_file(&fetch_head).await.unwrap();
+            cache
+                .update_tap_if_stale(&mut manager, &tap.full_name)
+                .await
+                .unwrap();
+            assert!(fetch_head.exists());
+        }
+        let moved = tmp.path().join("moved");
+        fs::rename(&checkout, &moved).await.unwrap();
+        assert!(cache
+            .update_tap_if_stale(&mut manager, &tap.full_name)
+            .await
+            .is_err());
+        fs::rename(&moved, &checkout).await.unwrap();
         git(
             &checkout,
             &[
@@ -855,6 +892,10 @@ end
         let head = git(&checkout, &["rev-parse", "HEAD"]);
         assert!(cache
             .update_tap(&mut manager, &tap.full_name)
+            .await
+            .is_err());
+        assert!(cache
+            .update_tap_if_stale(&mut manager, &tap.full_name)
             .await
             .is_err());
         assert_eq!(snapshot_bytes(&cache).await, changed);

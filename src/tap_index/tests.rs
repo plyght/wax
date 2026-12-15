@@ -63,7 +63,7 @@ async fn unchanged_snapshot_is_not_rewritten_and_paths_are_restored() {
         .unwrap()
         .modified()
         .unwrap();
-    let second = store.refresh(&tap).await.unwrap();
+    let second = store.read_current(&tap).await.unwrap();
     assert_eq!(fs::read(&store.index_path).await.unwrap(), bytes);
     assert_eq!(
         fs::metadata(&store.index_path)
@@ -108,7 +108,7 @@ async fn adds_modifies_deletes_and_renames_both_package_kinds() {
     fs::write(tap.path.join("Casks/new.rb"), cask("2.0"))
         .await
         .unwrap();
-    let index = store.refresh(&tap).await.unwrap();
+    let index = store.read_current(&tap).await.unwrap();
     let formulae = index.formulae();
     assert_eq!(
         formulae.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
@@ -121,7 +121,7 @@ async fn adds_modifies_deletes_and_renames_both_package_kinds() {
     fs::remove_file(tap.path.join("Casks/new.rb"))
         .await
         .unwrap();
-    assert!(store.refresh(&tap).await.unwrap().casks().is_empty());
+    assert!(store.read_current(&tap).await.unwrap().casks().is_empty());
 }
 
 #[tokio::test]

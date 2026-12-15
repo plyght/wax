@@ -1237,9 +1237,8 @@ end
                 .contains("mole is already on the latest version"),
         "{out:?}"
     );
-    assert!(!fs::read_to_string(&trace)
-        .unwrap_or_default()
-        .contains("git fetch"));
+    assert!(fs::read_to_string(&trace).unwrap_or_default().is_empty());
+    assert!(!cache.join("taps/index-v1").exists());
     for name in ["example", "abue-ammar/tinycast/tinycast"] {
         let out = run(name);
         assert!(

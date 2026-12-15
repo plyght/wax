@@ -120,6 +120,24 @@ impl TapIndexStore {
         }
     }
 
+    // An unchanged set of Ruby inputs already has a consistent snapshot. Only
+    // publishing a new snapshot needs Git and the second stability pass.
+    pub(crate) async fn read_current(&self, tap: &Tap) -> Result<TapIndex> {
+        if let Some(index) = self.load(tap).await? {
+            let inputs = read_inputs(tap).await?;
+            if inputs.len() == index.entries.len()
+                && inputs.iter().all(|(path, input)| {
+                    index.entries.get(path).is_some_and(|entry| {
+                        entry.kind == input.kind && entry.sha256 == input.sha256
+                    })
+                })
+            {
+                return Ok(index);
+            }
+        }
+        self.refresh(tap).await
+    }
+
     // Caller holds the same lock over any git fetch/reset and this refresh.
     pub(crate) async fn refresh(&self, tap: &Tap) -> Result<TapIndex> {
         let previous = self.load(tap).await?;

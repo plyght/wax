@@ -543,7 +543,7 @@ Unregister and delete a custom tap.
 Display all installed custom taps.
 
 `update <user/repo>`
-Update a tap to latest version (git pull).
+Fetch the latest version of a tap, even if Wax just updated it.
 
 **Arguments:**
 - `<user/repo>`: Tap identifier in GitHub format (e.g., homebrew/cask-versions)
@@ -574,8 +574,12 @@ For `list`:
 2. Shows GitHub URL for each tap
 
 For `update`:
-1. Runs git pull in tap directory
-2. Refreshes formula metadata
+1. Fetches the remote tap and resets the checkout to the fetched revision.
+2. Refreshes formula and cask metadata.
+
+Install and upgrade reuse successful remote tap updates for one hour. Run
+`wax tap update <user/repo>` to refresh sooner, or `wax update` to refresh all
+taps. Local edits remain visible without a fetch.
 
 **Tap Formula Usage:**
 ```bash

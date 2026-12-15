@@ -1,4 +1,4 @@
-use crate::api::Formula;
+use crate::api::{Cask, Formula};
 use crate::cache::Cache;
 use crate::cask::CaskState;
 use crate::error::{Result, WaxError};
@@ -24,7 +24,7 @@ pub async fn info(cache: &Cache, name: &str, cask: bool) -> Result<()> {
     cache.ensure_fresh().await?;
 
     if cask {
-        return info_cask(cache, name).await;
+        return info_cask(cache, name, &cache.load_all_casks().await?).await;
     }
 
     let formulae = cache.load_all_formulae().await?;
@@ -39,7 +39,7 @@ pub async fn info(cache: &Cache, name: &str, cask: bool) -> Result<()> {
             .any(|c| c.token == name || c.full_token == name);
 
         if cask_exists {
-            return info_cask(cache, name).await;
+            return info_cask(cache, name, &casks).await;
         }
 
         return Err(WaxError::FormulaNotFound(format!(
@@ -184,18 +184,14 @@ fn format_cask_installed_suffix(installed_version: Option<&String>, cask_version
     }
 }
 
-#[instrument(skip(cache))]
-async fn info_cask(cache: &Cache, name: &str) -> Result<()> {
-    cache.ensure_fresh().await?;
-
-    let casks = cache.load_all_casks().await?;
-
+#[instrument(skip(cache, casks))]
+async fn info_cask(cache: &Cache, name: &str, casks: &[Cask]) -> Result<()> {
     let cask_summary = casks
         .iter()
         .find(|c| c.token == name || c.full_token == name)
         .ok_or_else(|| WaxError::CaskNotFound(name.to_string()))?;
 
-    let cask = cache.fetch_cask_details(name).await?;
+    let cask = cache.fetch_cask_details_from_index(casks, name).await?;
 
     let display_name = cask.name.first().unwrap_or(&cask.token);
 
