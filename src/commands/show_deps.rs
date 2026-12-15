@@ -4,17 +4,41 @@ use crate::error::{Result, WaxError};
 use console::style;
 use std::collections::{HashMap, HashSet};
 
+fn core_covers_query<'a>(
+    index: &HashMap<&str, &'a crate::api::Formula>,
+    name: &'a str,
+    tree: bool,
+) -> bool {
+    let mut pending = vec![name];
+    let mut seen = HashSet::new();
+    while let Some(key) = pending.pop() {
+        let Some(item) = index.get(key) else {
+            return false;
+        };
+        if tree && seen.insert(key) {
+            pending.extend(item.dependencies.iter().flatten().map(String::as_str));
+        }
+    }
+    true
+}
+
 pub async fn deps(cache: &Cache, formula: &str, tree: bool, installed: bool) -> Result<()> {
     let catalog = crate::ui::Stage::new("deps.catalog");
-    let formulae = cache.load_all_formulae().await?;
+    let mut formulae = cache.query_formulae().await?;
     drop(catalog);
     let build = crate::ui::Stage::new("deps.map");
-    let formula_index: HashMap<_, _> = formulae
-        .iter()
-        .map(|f| (f.name.as_str(), f))
-        .chain(formulae.iter().map(|f| (f.full_name.as_str(), f)))
-        .collect();
+    let mut formula_index: HashMap<_, _> =
+        formulae.iter().map(|f| (f.full_name.as_str(), f)).collect();
     drop(build);
+    if !core_covers_query(&formula_index, formula, tree) {
+        drop(formula_index);
+        cache.append_taps(&mut formulae, None).await?;
+        formula_index = formulae
+            .iter()
+            .map(|f| (f.name.as_str(), f))
+            .chain(formulae.iter().map(|f| (f.full_name.as_str(), f)))
+            .collect();
+    }
     let _lookup = crate::ui::Stage::new("deps.lookup_and_output");
 
     let target = formula_index

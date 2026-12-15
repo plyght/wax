@@ -5,7 +5,7 @@ use crate::error::{Result, WaxError};
 use crate::install::InstallState;
 
 use console::style;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use tracing::instrument;
 
 fn tap_slug_from_qualified_name(qualified: &str) -> Option<String> {
@@ -28,14 +28,22 @@ pub async fn info(cache: &Cache, name: &str, cask: bool) -> Result<()> {
     }
 
     let catalog = crate::ui::Stage::new("info.catalog");
-    let formulae = cache.load_all_formulae().await?;
+    let mut formulae = cache.query_formulae().await?;
+    let installed = InstallState::new()?.load().await?;
+    let core = formulae
+        .iter()
+        .find(|f| f.name == name || f.full_name == name);
+    // Installed formulae may have reverse dependencies in a tap.
+    if core.is_none_or(|f| installed.contains_key(&f.name) || installed.contains_key(&f.full_name))
+    {
+        cache.append_taps(&mut formulae, None).await?;
+    }
     drop(catalog);
     let _lookup = crate::ui::Stage::new("info.lookup_and_output");
-    let formula_exists = formulae
+    let Some(formula) = formulae
         .iter()
-        .any(|f| f.name == name || f.full_name == name);
-
-    if !formula_exists {
+        .find(|f| f.name == name || f.full_name == name)
+    else {
         let casks = cache.load_all_casks().await?;
         let cask_exists = casks
             .iter()
@@ -49,14 +57,9 @@ pub async fn info(cache: &Cache, name: &str, cask: bool) -> Result<()> {
             "{} (not found as formula or cask)",
             name
         )));
-    }
+    };
 
-    let formula = formulae
-        .iter()
-        .find(|f| f.name == name || f.full_name == name)
-        .ok_or_else(|| WaxError::FormulaNotFound(name.to_string()))?;
-
-    info_formula(formula, name, &formulae).await
+    info_formula(formula, name, &formulae, &installed)
 }
 
 fn format_formula_installed_suffix(formula: &Formula) -> String {
@@ -80,7 +83,12 @@ fn format_formula_installed_suffix(formula: &Formula) -> String {
     }
 }
 
-async fn info_formula(formula: &Formula, name: &str, formulae: &[Formula]) -> Result<()> {
+fn info_formula(
+    formula: &Formula,
+    name: &str,
+    formulae: &[Formula],
+    installed_packages: &HashMap<String, crate::install::InstalledPackage>,
+) -> Result<()> {
     let installed_suffix = format_formula_installed_suffix(formula);
 
     println!();
@@ -128,19 +136,16 @@ async fn info_formula(formula: &Formula, name: &str, formulae: &[Formula]) -> Re
     }
 
     // Show "why installed" section if the package is installed locally
-    let state = InstallState::new()?;
-    let installed_packages = state.load().await?;
     let installed_pkg = installed_packages
         .get(name)
         .or_else(|| installed_packages.get(formula.full_name.as_str()))
         .or_else(|| installed_packages.get(&formula.name));
     if let Some(pkg) = installed_pkg {
         println!();
-        let installed_names: HashSet<String> = installed_packages.keys().cloned().collect();
         let dependents: Vec<&str> = formulae
             .iter()
             .filter(|f| {
-                installed_names.contains(&f.name)
+                installed_packages.contains_key(&f.name)
                     && f.dependencies
                         .as_deref()
                         .unwrap_or_default()

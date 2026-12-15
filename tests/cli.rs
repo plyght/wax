@@ -1190,6 +1190,49 @@ fn single_formula_upgrade_does_not_reinstall_dependents() {
 
 #[cfg(unix)]
 #[test]
+fn core_queries_skip_broken_taps_until_a_dependency_needs_them() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let cache = home.join(".wax/cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(home.join(".wax/taps.json"), "invalid").unwrap();
+    fs::write(cache.join("casks.json"), "[]").unwrap();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    fs::write(
+        cache.join("metadata.json"),
+        serde_json::json!({"last_updated":now,"formula_count":1,"cask_count":0}).to_string(),
+    )
+    .unwrap();
+    let mut items = serde_json::json!([{"name":"mole","full_name":"mole","homepage":"","versions":{"stable":"1.77.0","bottle":false}}]);
+    fs::write(cache.join("formulae.json"), items.to_string()).unwrap();
+    let run = |args: &[&str]| {
+        wax_with_home(home)
+            .env("WAX_CACHE_DIR", &cache)
+            .env("CI", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [&["info", "mole"][..], &["deps", "--tree", "mole"]] {
+        let out = run(args);
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("mole"));
+    }
+    items[0]["dependencies"] = serde_json::json!(["fixture/availability/example"]);
+    fs::write(cache.join("formulae.json"), items.to_string()).unwrap();
+    let direct = run(&["deps", "mole"]);
+    assert!(direct.status.success(), "{direct:?}");
+    assert!(String::from_utf8_lossy(&direct.stdout).contains("fixture/availability/example"));
+    let tree = run(&["deps", "--tree", "mole"]);
+    assert!(
+        String::from_utf8_lossy(&tree.stderr).contains("Failed to parse taps.json"),
+        "{tree:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn named_upgrade_fetches_only_the_selected_tap() {
     use std::fs;
     let tmp = tempfile::tempdir().unwrap();

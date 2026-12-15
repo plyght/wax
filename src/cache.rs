@@ -350,6 +350,48 @@ impl Cache {
             .await
     }
 
+    /// Only for display and dependency queries: installation needs the full bottle files.
+    pub async fn query_formulae(&self) -> Result<Vec<Formula>> {
+        use std::io::Write;
+        let _stage = crate::ui::Stage::new("index.query");
+        let path = self.cache_dir.join("formulae-query-v1.bin");
+        let source = fs::metadata(self.formulae_path()).await.ok();
+        let stamp = source.and_then(|m| bincode::serialize(&(m.modified().ok()?, m.len())).ok());
+        if let Some(stamp) = &stamp {
+            let read = crate::ui::Stage::new("index.query.read");
+            if let Ok(bytes) = fs::read(&path).await {
+                drop(read);
+                let _decode = crate::ui::Stage::new("index.query.decode");
+                if let Some(input) = bytes.strip_prefix(stamp.as_slice()) {
+                    if let Ok(items) = decode_index(input) {
+                        return Ok(items);
+                    }
+                }
+            }
+        }
+        let mut items = self.load_formulae().await?;
+        for item in &mut items {
+            item.bottle = None;
+        }
+        // Bind the snapshot to the source read above, even if an update races us.
+        if let Some(stamp) = stamp {
+            let _build = crate::ui::Stage::new("index.query.build");
+            if let (Ok(mut tmp), Ok(bytes)) = (
+                tempfile::NamedTempFile::new_in(&self.cache_dir),
+                encode_index(&items),
+            ) {
+                if tmp
+                    .write_all(&stamp)
+                    .and_then(|_| tmp.write_all(&bytes))
+                    .is_ok()
+                {
+                    let _ = tmp.persist(path);
+                }
+            }
+        }
+        Ok(items)
+    }
+
     pub async fn load_casks(&self) -> Result<Vec<Cask>> {
         let _stage = crate::ui::Stage::new("index.casks");
         self.load_index(&self.casks_path(), &self.casks_bin_path())
@@ -715,20 +757,33 @@ impl Cache {
     }
 
     pub async fn load_formulae_and_casks(&self) -> Result<(Arc<Vec<Formula>>, Vec<Cask>)> {
-        let mut manager = TapManager::new()?;
-        manager.load().await?;
         let mut formulae = self.load_formulae().await?;
         let mut casks = self.load_casks().await?;
+        self.append_taps(&mut formulae, Some(&mut casks)).await?;
+        Ok((Arc::new(formulae), casks))
+    }
+
+    pub async fn append_taps(
+        &self,
+        formulae: &mut Vec<Formula>,
+        mut casks: Option<&mut Vec<Cask>>,
+    ) -> Result<()> {
+        let mut manager = TapManager::new()?;
+        manager.load().await?;
         for (tap, index) in self.load_tap_indexes(&manager).await? {
             if let Some(index) = index {
                 formulae.extend(index.formulae());
-                casks.extend(index.casks());
+                if let Some(casks) = &mut casks {
+                    casks.extend(index.casks());
+                }
             } else {
                 formulae.extend(manager.load_formulae_from_tap(&tap).await?);
-                casks.extend(manager.load_casks_from_tap(&tap).await?);
+                if let Some(casks) = &mut casks {
+                    casks.extend(manager.load_casks_from_tap(&tap).await?);
+                }
             }
         }
-        Ok((Arc::new(formulae), casks))
+        Ok(())
     }
 
     pub async fn load_all_casks(&self) -> Result<Vec<Cask>> {

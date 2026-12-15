@@ -19,7 +19,7 @@ Enable verbose logging. Writes detailed logs to cache directory.
 Show command duration in result output.
 
 `WAX_PROFILE=1 wax search nginx`
-Write tab-separated `wax-profile`, stage name, and elapsed microseconds to stderr without changing stdout. Use this with `search`, `info`, or `deps --tree` to separate catalog loading from query work. `run` covers CLI parsing through command completion, excluding runtime startup and shutdown. Timings nest: `search.catalog` includes index reads, decoding, and local tap indexes. Repeated index stages can refer to different catalogs. A JSON decode following a failed binary decode indicates a cache fallback.
+Write tab-separated `wax-profile`, stage name, and elapsed microseconds to stderr without changing stdout. Use this with `search`, `info`, or `deps --tree` to separate catalog loading from query work. `run` includes CLI parsing and runtime startup but excludes shutdown. Timings nest: `search.catalog` includes index reads, decoding, and local tap indexes. The first query after a formula catalog change builds a smaller index without bottle files (`index.query.build`). Later queries read that index (`index.query.decode`).
 
 `--help, -h`
 Display help information for wax or specific commands.

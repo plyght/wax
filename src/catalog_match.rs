@@ -1,49 +1,98 @@
 //! Shared catalogue search scoring (Homebrew names, Scoop/winget/choco ids).
 
 pub fn catalog_match_score(name: &str, query: &str) -> Option<i32> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+    name_score(name, &query.trim().to_lowercase(), &mut String::new())
+}
+
+fn lowercase<'a>(text: &'a str, scratch: &'a mut String) -> &'a str {
+    if !text.is_ascii() {
+        // Unicode lowercasing can expand characters and depend on surrounding text.
+        *scratch = text.to_lowercase();
+    } else if text.bytes().any(|b| b.is_ascii_uppercase()) {
+        scratch.clear();
+        scratch.push_str(text);
+        scratch.make_ascii_lowercase();
+    } else {
+        return text;
+    }
+    scratch
+}
+
+fn name_score(name: &str, query: &str, scratch: &mut String) -> Option<i32> {
+    if query.is_empty() {
         return None;
     }
-    let n = name.to_lowercase();
-    if n == q {
-        return Some(1000);
+    let name = lowercase(name, scratch);
+    match name.find(query)? {
+        0 if name.len() == query.len() => Some(1000),
+        0 => Some(900),
+        _ => Some(850),
     }
-    if n.starts_with(&q) {
-        return Some(900);
-    }
-    if n.contains(&q) {
-        return Some(850);
-    }
-    None
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn match_score(name: &str, desc: Option<&str>, query: &str) -> Option<i32> {
-    if let Some(score) = catalog_match_score(name, query) {
-        return Some(score);
-    }
-    if let Some(desc) = desc {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
-            return None;
-        }
-        let desc_lower = desc.to_lowercase();
-        if desc_lower.contains(&q) {
-            return Some(300);
-        } else if q.contains('-') {
-            let q_spaces = q.replace('-', " ");
-            if desc_lower.contains(&q_spaces) {
-                return Some(250);
-            }
+pub struct CatalogMatcher {
+    query: String,
+    spaced: Option<String>,
+    scratch: String,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl CatalogMatcher {
+    pub fn new(query: &str) -> Self {
+        let query = query.trim().to_lowercase();
+        let spaced = query.contains('-').then(|| query.replace('-', " "));
+        Self {
+            query,
+            spaced,
+            scratch: String::new(),
         }
     }
-    None
+
+    pub fn score<'a>(
+        &mut self,
+        names: impl IntoIterator<Item = &'a str>,
+        desc: Option<&str>,
+    ) -> Option<i32> {
+        let best = names
+            .into_iter()
+            .filter_map(|name| name_score(name, &self.query, &mut self.scratch))
+            .max();
+        if best.is_some() || self.query.is_empty() {
+            return best;
+        }
+        let desc = lowercase(desc?, &mut self.scratch);
+        if desc.contains(&self.query) {
+            Some(300)
+        } else {
+            desc.contains(self.spaced.as_deref()?).then_some(250)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "windows"))]
+    fn match_score(name: &str, desc: Option<&str>, query: &str) -> Option<i32> {
+        CatalogMatcher::new(query).score([name], desc)
+    }
+
+    #[test]
+    fn unicode_lowercase_preserves_expansion_and_final_sigma() {
+        assert_eq!(catalog_match_score("İ", "i\u{307}"), Some(1000));
+        assert_eq!(catalog_match_score("ος", " ΟΣ "), Some(1000));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn reused_matcher_prefers_literal_over_spaced_description() {
+        let mut matcher = CatalogMatcher::new(" CAFÉ-TOOL ");
+        assert_eq!(matcher.score(["rg"], Some("CAFÉ TOOL")), Some(250));
+        assert_eq!(matcher.score(["rg"], Some("café-tool")), Some(300));
+        assert_eq!(matcher.score(["rg"], Some("TOOL")), None);
+    }
 
     #[test]
     fn rejects_loose_matches() {

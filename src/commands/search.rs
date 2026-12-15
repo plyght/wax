@@ -80,16 +80,28 @@ async fn search_windows(cache: &Cache, query: &str) -> Result<()> {
 
 #[cfg(not(target_os = "windows"))]
 struct UnixSearchResults<'a> {
-    formula_matches: Vec<&'a crate::api::Formula>,
-    tap_matches: Vec<&'a crate::api::Formula>,
-    cask_matches: Vec<&'a crate::api::Cask>,
+    formula_matches: Vec<(&'a crate::api::Formula, i32)>,
+    tap_matches: Vec<(&'a crate::api::Formula, i32)>,
+    cask_matches: Vec<(&'a crate::api::Cask, i32)>,
 }
 
 #[cfg(not(target_os = "windows"))]
-fn best_of(a: Option<i32>, b: Option<i32>) -> Option<i32> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
+fn keep_top<'a, T>(
+    matches: &mut Vec<(&'a T, i32)>,
+    item: &'a T,
+    score: i32,
+    limit: usize,
+    name: impl Fn(&T) -> &str,
+) {
+    // Insert after equal keys to preserve catalogue order, even at the cutoff.
+    let index = matches.partition_point(|&(other, rank)| {
+        rank > score || (rank == score && name(other) <= name(item))
+    });
+    if index < limit {
+        if matches.len() == limit {
+            matches.pop();
+        }
+        matches.insert(index, (item, score));
     }
 }
 
@@ -99,61 +111,27 @@ fn find_unix_matches<'a>(
     casks: &'a [crate::api::Cask],
     query: &str,
 ) -> UnixSearchResults<'a> {
-    let core_formulae: Vec<_> = formulae
-        .iter()
-        .filter(|f| !f.full_name.contains('/') || f.full_name.starts_with("homebrew/"))
-        .collect();
-
-    let tap_formulae: Vec<_> = formulae
-        .iter()
-        .filter(|f| f.full_name.contains('/') && !f.full_name.starts_with("homebrew/"))
-        .collect();
-
-    let mut formula_matches: Vec<_> = core_formulae
-        .iter()
-        .filter_map(|f| {
-            crate::catalog_match::match_score(&f.name, f.desc.as_deref(), query)
-                .map(|score| (*f, score))
-        })
-        .collect();
-
-    let mut tap_matches: Vec<_> = tap_formulae
-        .iter()
-        .filter_map(|f| {
-            let name_score = crate::catalog_match::match_score(&f.name, f.desc.as_deref(), query);
-            let full_name_score =
-                crate::catalog_match::match_score(&f.full_name, f.desc.as_deref(), query);
-            best_of(name_score, full_name_score).map(|score| (*f, score))
-        })
-        .collect();
-
-    let mut cask_matches: Vec<_> = casks
-        .iter()
-        .filter_map(|c| {
-            let token_score = crate::catalog_match::match_score(&c.token, c.desc.as_deref(), query);
-            let name_score = c
-                .name
-                .iter()
-                .filter_map(|n| crate::catalog_match::match_score(n, c.desc.as_deref(), query))
-                .max();
-            best_of(token_score, name_score).map(|score| (c, score))
-        })
-        .collect();
-
-    formula_matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
-    tap_matches.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| a.0.full_name.cmp(&b.0.full_name))
-    });
-    cask_matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.token.cmp(&b.0.token)));
-
-    let formula_matches: Vec<_> = formula_matches
-        .into_iter()
-        .take(20)
-        .map(|(f, _)| f)
-        .collect();
-    let tap_matches: Vec<_> = tap_matches.into_iter().take(10).map(|(f, _)| f).collect();
-    let cask_matches: Vec<_> = cask_matches.into_iter().take(20).map(|(c, _)| c).collect();
+    let mut matcher = crate::catalog_match::CatalogMatcher::new(query);
+    let mut formula_matches = Vec::with_capacity(20);
+    let mut tap_matches = Vec::with_capacity(10);
+    let mut cask_matches = Vec::with_capacity(20);
+    for f in formulae {
+        let is_tap = f.full_name.contains('/') && !f.full_name.starts_with("homebrew/");
+        let names = std::iter::once(f.name.as_str()).chain(is_tap.then_some(f.full_name.as_str()));
+        if let Some(score) = matcher.score(names, f.desc.as_deref()) {
+            if is_tap {
+                keep_top(&mut tap_matches, f, score, 10, |f| &f.full_name);
+            } else {
+                keep_top(&mut formula_matches, f, score, 20, |f| &f.name);
+            }
+        }
+    }
+    for c in casks {
+        let names = std::iter::once(c.token.as_str()).chain(c.name.iter().map(String::as_str));
+        if let Some(score) = matcher.score(names, c.desc.as_deref()) {
+            keep_top(&mut cask_matches, c, score, 20, |c| &c.token);
+        }
+    }
 
     UnixSearchResults {
         formula_matches,
@@ -178,7 +156,7 @@ fn print_unix_results(
     }
 
     println!();
-    for formula in &results.formula_matches {
+    for &(formula, _) in &results.formula_matches {
         print_formula(
             formula,
             installed_packages.contains_key(&formula.name),
@@ -186,7 +164,7 @@ fn print_unix_results(
         );
     }
 
-    for formula in &results.tap_matches {
+    for &(formula, _) in &results.tap_matches {
         print_formula(
             formula,
             installed_packages.contains_key(&formula.name),
@@ -194,7 +172,7 @@ fn print_unix_results(
         );
     }
 
-    for cask in &results.cask_matches {
+    for &(cask, _) in &results.cask_matches {
         print_cask(cask, installed_casks.contains_key(&cask.token));
     }
 
@@ -252,7 +230,9 @@ async fn search_unix(cache: &Cache, raw_query: &str) -> Result<()> {
     cache.ensure_fresh().await?;
 
     let catalog = crate::ui::Stage::new("search.catalog");
-    let (formulae, casks) = cache.load_formulae_and_casks().await?;
+    let mut formulae = cache.query_formulae().await?;
+    let mut casks = cache.load_casks().await?;
+    cache.append_taps(&mut formulae, Some(&mut casks)).await?;
     drop(catalog);
 
     let installed = crate::ui::Stage::new("search.installed");
@@ -361,12 +341,13 @@ mod tests {
     }
 
     #[test]
-    fn best_of_takes_the_higher_of_two_scores() {
-        assert_eq!(best_of(Some(850), Some(1000)), Some(1000));
-        assert_eq!(best_of(Some(1000), Some(850)), Some(1000));
-        assert_eq!(best_of(None, Some(700)), Some(700));
-        assert_eq!(best_of(Some(700), None), Some(700));
-        assert_eq!(best_of(None, None), None);
+    fn late_exact_hit_displaces_last_tie_without_reordering_duplicates() {
+        let mut casks: Vec<_> = (0..21).map(|_| cask("anaconda", &[], None)).collect();
+        casks.push(cask("zzz-conda-tool", &["Anaconda", "Conda"], None));
+        let results = find_unix_matches(&[], &casks, " CONDA ");
+        assert_eq!(results.cask_matches.len(), 20);
+        assert_eq!(results.cask_matches[0].0.token, "zzz-conda-tool");
+        assert!(std::ptr::eq(results.cask_matches[19].0, &casks[18]));
     }
 
     #[test]
@@ -379,7 +360,7 @@ mod tests {
         ];
         let results = find_unix_matches(&[], &casks, "conda");
         assert_eq!(results.cask_matches.len(), 2);
-        assert_eq!(results.cask_matches[0].token, "zzz-conda-tool");
+        assert_eq!(results.cask_matches[0].0.token, "zzz-conda-tool");
     }
 
     #[test]
@@ -389,7 +370,7 @@ mod tests {
             formula("ripgrep", "ripgrep", None),
         ];
         let results = find_unix_matches(&formulae, &[], "ripgrep");
-        assert_eq!(results.formula_matches[0].name, "ripgrep");
+        assert_eq!(results.formula_matches[0].0.name, "ripgrep");
     }
 
     #[test]
@@ -400,9 +381,9 @@ mod tests {
         ];
         let results = find_unix_matches(&formulae, &[], "ripgrep");
         assert_eq!(results.formula_matches.len(), 1);
-        assert_eq!(results.formula_matches[0].full_name, "ripgrep");
+        assert_eq!(results.formula_matches[0].0.full_name, "ripgrep");
         assert_eq!(results.tap_matches.len(), 1);
-        assert_eq!(results.tap_matches[0].full_name, "plyght/tap/ripgrep");
+        assert_eq!(results.tap_matches[0].0.full_name, "plyght/tap/ripgrep");
     }
 
     #[test]
@@ -430,7 +411,7 @@ mod tests {
         ];
         let results = find_unix_matches(&formulae, &[], "ripgrep");
         assert_eq!(results.formula_matches.len(), 2);
-        assert_eq!(results.formula_matches[0].name, "ripgrep");
+        assert_eq!(results.formula_matches[0].0.name, "ripgrep");
     }
 
     #[test]
