@@ -1120,6 +1120,100 @@ fn self_update_help_mentions_stable_and_nightly_flags() {
     assert!(stdout.contains("--clean"), "{stdout}");
 }
 
+#[cfg(unix)]
+#[test]
+fn cellar_wax_uses_self_update_even_when_discovered() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let keg = root.join("Cellar/wax").join(env!("CARGO_PKG_VERSION"));
+    let cache = root.join(".wax/cache");
+    fs::create_dir_all(keg.join("bin")).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_wax"), keg.join("bin/wax")).unwrap();
+    fs::write(cache.join("formulae.json"), "[]").unwrap();
+    fs::write(cache.join("casks.json"), "[]").unwrap();
+    fs::write(root.join(".wax/installed.json"), serde_json::json!({"wax": {
+        "name":"wax", "platform":std::env::consts::OS, "version":env!("CARGO_PKG_VERSION"), "install_date":1
+    }}).to_string()).unwrap();
+    let mut cmd = Command::new(keg.join("bin/wax"));
+    cmd.env("HOME", root)
+        .env("PATH", root)
+        .env("WAX_CACHE_DIR", cache)
+        .env("WAX_TEST_CELLAR", root.join("Cellar"));
+    let out = cmd.args(["upgrade", "wax", "--dry-run"]).output().unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("(self-update)"),
+        "{out:?}"
+    );
+    fs::write(keg.join("INSTALL_RECEIPT.json"), "{}").unwrap();
+    fs::write(
+        root.join("brew"),
+        "#!/bin/sh\ntest \"$*\" = 'upgrade wax'\n",
+    )
+    .unwrap();
+    fs::set_permissions(root.join("brew"), fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(keg.join("bin/wax"))
+        .env("HOME", root)
+        .env("PATH", root)
+        .arg("self-update")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("brew upgrade wax"),
+        "{out:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn services_use_systemd_without_brew() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let ctl = root.join("systemctl");
+    fs::write(&ctl, "#!/bin/sh\necho \"$*\"\nexit ${RESULT:-0}\n").unwrap();
+    fs::set_permissions(ctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str], result: &str| {
+        wax_with_home(root)
+            .env("PATH", root)
+            .env("RESULT", result)
+            .arg("services")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let unit = root.join(".local/wax/opt/redis/sh.brew.redis.service");
+    fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    fs::write(&unit, "[Service]\nExecStart=/bin/true\n").unwrap();
+    for (args, expected) in [
+        (
+            &["start", "tailscale"][..],
+            "--system --no-pager enable --now tailscaled.service".to_owned(),
+        ),
+        (
+            &["--user", "start", "redis"],
+            format!("--user --no-pager enable --now {}", unit.display()),
+        ),
+        (
+            &["stop", "redis", "--user"],
+            "--user --no-pager disable --now sh.brew.redis.service".to_owned(),
+        ),
+        (
+            &["--system", "restart", "redis"],
+            "--system --no-pager restart redis.service".to_owned(),
+        ),
+    ] {
+        let out = run(args, "0");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+    }
+    assert!(!run(&["status", "tailscale"], "3").status.success());
+    assert!(!run(&["start", "../invalid"], "0").status.success());
+}
+
 fn has_timing_line(stdout: &str) -> bool {
     stdout.lines().any(|line| {
         let trimmed = line.trim();

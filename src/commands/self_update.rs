@@ -95,6 +95,14 @@ pub async fn detect_install_method() -> InstallMethod {
 
     // Check if it's installed inside a Cellar (Homebrew or Wax cellar)
     if path_str.contains("/Cellar/wax/") || path_str.contains("/Cellar/waxpkg/") {
+        // Wax also discovers packages installed by Homebrew in a shared Cellar.
+        if exe_path
+            .ancestors()
+            .nth(2)
+            .is_some_and(|keg| keg.join("INSTALL_RECEIPT.json").is_file())
+        {
+            return InstallMethod::Homebrew;
+        }
         if let Ok(state) = crate::install::InstallState::new() {
             if let Ok(installed) = state.load().await {
                 if installed.contains_key("wax") || installed.contains_key("waxpkg") {
@@ -146,35 +154,6 @@ async fn update_from_brew() -> Result<()> {
 
     if !status.success() {
         return Err(WaxError::SelfUpdateError("brew upgrade failed".to_string()));
-    }
-
-    Ok(())
-}
-
-async fn update_from_wax() -> Result<()> {
-    println!(
-        "  {} {}",
-        style("detected:").dim(),
-        style("Wax installation").cyan()
-    );
-    println!(
-        "  {} running {} (live output below)",
-        style("upgrade:").dim(),
-        style("wax install wax --force").yellow()
-    );
-
-    let exe_path = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("wax"));
-
-    let status = std::process::Command::new(exe_path)
-        .args(["install", "wax", "--force"])
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .status()
-        .map_err(|e| WaxError::SelfUpdateError(format!("Failed to run wax install: {e}")))?;
-
-    if !status.success() {
-        return Err(WaxError::SelfUpdateError("wax install failed".to_string()));
     }
 
     Ok(())
@@ -294,11 +273,16 @@ fn install_binary(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn update_from_releases(force: bool) -> Result<()> {
+async fn update_from_releases(method: InstallMethod, force: bool) -> Result<()> {
     println!(
         "  {} {}",
         style("detected:").dim(),
-        style("Script / binary release installation").cyan()
+        style(if method == InstallMethod::Wax {
+            "Wax installation"
+        } else {
+            "Script / binary release installation"
+        })
+        .cyan()
     );
 
     let client = crate::http_client::api();
@@ -397,8 +381,9 @@ pub async fn self_update(
             let method = detect_install_method().await;
             match method {
                 InstallMethod::Homebrew => update_from_brew().await,
-                InstallMethod::Wax => update_from_wax().await,
-                InstallMethod::Script => update_from_releases(force).await,
+                InstallMethod::Wax | InstallMethod::Script => {
+                    update_from_releases(method, force).await
+                }
                 InstallMethod::Cargo | InstallMethod::Custom => update_from_crates(force).await,
             }
         }

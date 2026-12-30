@@ -15,6 +15,8 @@ pub mod provenance;
 pub mod reinstall;
 pub mod search;
 pub mod self_update;
+#[cfg(target_os = "linux")]
+pub mod services;
 
 pub mod show_deps;
 pub mod source;

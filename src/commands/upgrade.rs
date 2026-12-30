@@ -89,6 +89,9 @@ pub async fn upgrade(
 ) -> Result<()> {
     let start = std::time::Instant::now();
 
+    if packages == ["wax"] && (!ask || dry_run) {
+        return upgrade_single(cache, "wax", dry_run, &[]).await;
+    }
     cache.ensure_fresh().await?;
     if packages.is_empty() {
         if !dry_run {
@@ -946,6 +949,19 @@ async fn upgrade_single(
     dry_run: bool,
     core: &[crate::api::Formula],
 ) -> Result<()> {
+    if formula_name == "wax" {
+        if dry_run {
+            println!(
+                "{}: {} → latest (self-update)",
+                style("wax").magenta(),
+                style(WAX_VERSION).dim()
+            );
+            println!("\ndry run - no changes made");
+            return Ok(());
+        }
+        return self_update(Channel::Stable, false, None).await;
+    }
+
     let state = InstallState::new()?;
     state.sync_from_cellar().await?;
     let installed_packages = state.load().await?;
@@ -975,17 +991,6 @@ async fn upgrade_single(
             .cloned()
         {
             pkg
-        } else if formula_name == "wax" {
-            if dry_run {
-                println!(
-                    "{}: {} → latest (self-update)",
-                    style("wax").magenta(),
-                    style(WAX_VERSION).dim()
-                );
-                println!("\ndry run - no changes made");
-                return Ok(());
-            }
-            return self_update(Channel::Stable, false, None).await;
         } else {
             return Err(WaxError::NotInstalled(formula_name.to_string()));
         }
