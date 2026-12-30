@@ -177,6 +177,10 @@ enum Commands {
     #[command(alias = "find")]
     Search { query: String },
 
+    #[cfg(target_os = "linux")]
+    #[command(about = "Manage installed Linux services with systemd")]
+    Services(commands::services::Services),
+
     #[command(about = "Show formula details  [alias: show]")]
     #[command(visible_alias = "show")]
     Info {
@@ -843,6 +847,8 @@ async fn execute_command(command: Commands, cache: &Cache, yes: bool) -> Result<
             no_clean,
         } => run_self_update(nightly, force, clean, no_clean).await,
         Commands::Search { query } => commands::search::search(cache, &query).await,
+        #[cfg(target_os = "linux")]
+        Commands::Services(services) => services.run(),
         Commands::Info { formula, cask } => {
             #[cfg(target_os = "windows")]
             crate::error::reject_homebrew_cli("info")?;

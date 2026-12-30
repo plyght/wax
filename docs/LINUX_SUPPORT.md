@@ -35,6 +35,12 @@ To relocate Linux bottles, install `patchelf` with your distribution's package m
 
 If `command -v tree` finds the program but Bash reports “cannot execute: required file not found”, run `wax reinstall tree` with the updated Wax. `wax link tree` only recreates links.
 
+## Linux services
+
+`wax services` lists systemd unit files. Use `start`, `stop`, `restart`, or `status` with a service name. Start also enables automatic startup, and stop disables it. Wax uses the user manager by default and looks for `sh.brew.<name>.service` in installed packages. Use `--system` for registered system services or `--user` to explicitly select the user manager.
+
+On Bazzite with the distribution's Tailscale installed, `wax services start tailscale` selects the system `tailscaled.service`. If authorization is required, use `sudo wax services start tailscale`. Check it with `wax services status tailscale`. Wax never registers a user-writable bottle as a root service. A Homebrew bottle alone does not supply the distribution's system unit.
+
 ## Cross-Platform Directories
 
 Uses the `directories` crate for platform-appropriate paths:

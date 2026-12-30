@@ -57,6 +57,10 @@ pub enum WaxError {
     #[error("Self-update error: {0}")]
     SelfUpdateError(String),
 
+    #[cfg(target_os = "linux")]
+    #[error("Service error: {0}")]
+    ServiceError(String),
+
     #[error("Version not found: {0}")]
     VersionNotFound(String),
 
