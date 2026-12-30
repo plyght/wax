@@ -19,6 +19,18 @@ warn()  { printf "${YELLOW}! %s${NC}\n" "$*" >&2; }
 die()   { printf "${RED}error: %s${NC}\n" "$*" >&2; exit 1; }
 
 path_hint() {
+  if [[ "$OSTYPE" == linux* && "${SHELL:-/bin/bash}" == */bash ]]; then
+    local paths=() dir
+    for dir in "$INSTALL_DIR" "$HOME/.local/wax/bin" "$HOME/.local/wax/sbin"; do
+      [[ ":$PATH:" == *":$dir:"* ]] || paths+=("$dir")
+    done
+    if (( ${#paths[@]} )); then
+      printf '\nRun this now and add it to ~/.bashrc for future Bash sessions:\n  export PATH='
+      printf '%q:' "${paths[@]}"
+      printf '"$PATH"\n'
+    fi
+    return
+  fi
   if command -v wax &>/dev/null 2>&1; then
     return
   fi

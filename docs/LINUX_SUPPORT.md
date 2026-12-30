@@ -21,6 +21,18 @@ The system automatically detects the Homebrew installation location:
 - Linuxbrew: `/home/linuxbrew/.linuxbrew` (default)
 - Falls back to `/usr/local` or `brew --prefix` command
 
+### Bash setup without Homebrew
+
+Install `patchelf` with your distribution's package manager (on Debian or Ubuntu, `sudo apt install patchelf`). Wax uses the prefix's `lib/ld.so` when available, otherwise the system glibc loader. Some bottles require a newer glibc than your distribution provides.
+
+For `wax install --user`, add this line to `~/.bashrc` and run it in your current shell:
+
+```bash
+export PATH="$HOME/.local/bin:$HOME/.local/wax/bin:$HOME/.local/wax/sbin:$PATH"
+```
+
+If `command -v tree` finds the program but Bash reports “cannot execute: required file not found”, run `wax reinstall tree` with the updated Wax. `wax link tree` only recreates links.
+
 ## Cross-Platform Directories
 
 Uses the `directories` crate for platform-appropriate paths:
@@ -95,7 +107,7 @@ cargo check --target aarch64-unknown-linux-gnu
 ```
 
 ### Runtime Testing
-1. **Linux**: Install Homebrew/Linuxbrew first
+1. **Linux**: Install `patchelf` and configure your shell as above
 2. Test formula installation: `wax install wget`
 3. Verify error on cask attempt: `wax install --cask firefox` (should fail gracefully)
 4. Check platform detection: Look for correct bottle platform in logs
@@ -108,7 +120,6 @@ cargo check --target aarch64-unknown-linux-gnu
 - System dependencies may differ from macOS
 
 ### Both Platforms
-- Requires Homebrew/Linuxbrew installation
 - Unix-only (Windows not supported - symlinks are Unix-specific)
 
 ## Future Enhancements

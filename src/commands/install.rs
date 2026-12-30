@@ -941,32 +941,26 @@ fn should_update_tap(already_updated: bool, added_during_install: bool) -> bool 
     !already_updated && !added_during_install
 }
 
-fn hint_user_prefix_path_if_needed(install_mode: InstallMode, quiet: bool) {
-    if quiet || install_mode != InstallMode::User {
+pub(super) fn hint_prefix_path_if_needed(install_mode: InstallMode, quiet: bool) {
+    if quiet || (install_mode != InstallMode::User && !cfg!(target_os = "linux")) {
         return;
     }
     let Ok(prefix) = install_mode.prefix() else {
         return;
     };
-    let bin_dir = prefix.join("bin");
-    if !bin_dir.exists() {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let missing: Vec<_> = [prefix.join("bin"), prefix.join("sbin")]
+        .into_iter()
+        .filter(|dir| dir.is_dir() && !std::env::split_paths(&path).any(|p| p == *dir))
+        .collect();
+    if missing.is_empty() {
         return;
     }
-    let Ok(path_var) = std::env::var("PATH") else {
-        return;
-    };
-    let bin_str = bin_dir.to_string_lossy();
-    if path_var.split(':').any(|p| p == bin_str.as_ref()) {
-        return;
+    if let Ok(paths) = std::env::join_paths(missing) {
+        let paths = paths.to_string_lossy().replace('\'', "'\\''");
+        println!("\nRun this now and add it to your shell profile (~/.bashrc for Bash):");
+        println!("  export PATH='{paths}':\"$PATH\"");
     }
-    println!();
-    println!("{}", style("Installed programs are linked under:").yellow());
-    println!("  {}", bin_dir.display());
-    println!(
-        "{}",
-        style("Add this to your shell profile if a command is not found:").dim()
-    );
-    println!("  export PATH=\"{}:$PATH\"", bin_dir.display());
 }
 
 async fn ensure_install_taps(
@@ -1302,7 +1296,7 @@ pub(crate) async fn install_impl(
         if !detected_casks.is_empty() {
             install_casks(cache, &detected_casks, dry_run, ask, quiet, false).await?;
         }
-        hint_user_prefix_path_if_needed(install_mode, quiet);
+        hint_prefix_path_if_needed(install_mode, quiet);
         return Ok(());
     }
 
@@ -1721,21 +1715,26 @@ pub(crate) async fn install_impl(
         return Err(WaxError::Interrupted);
     }
 
-    if !failed_packages.is_empty() && !quiet {
-        for err in &failed_packages {
-            eprintln!("{}", err);
-        }
-        if all_to_install.len() == failed_packages.len() {
-            return Err(WaxError::InstallError(
-                "All package downloads failed".to_string(),
-            ));
-        }
+    if !failed_packages.is_empty() {
+        return Err(WaxError::InstallError(failed_packages.join("\n")));
     }
 
     check_cancelled()?;
     drop(multi);
 
     let state_snapshot = state.load().await?;
+    // Downloads finish out of order. Check commands only once their dependencies are linked.
+    #[cfg(target_os = "linux")]
+    for name in &user_direct_formula_names {
+        if let Some(pkg) = state_snapshot.get(name).filter(|pkg| !pkg.from_source) {
+            let keg = cellar.join(name).join(&pkg.version);
+            for dir in [keg.join("bin"), keg.join("sbin")] {
+                if dir.is_dir() && !dir.is_symlink() {
+                    BottleDownloader::validate_runtime(&dir)?;
+                }
+            }
+        }
+    }
     let installed_names: std::collections::HashSet<String> =
         state_snapshot.keys().cloned().collect();
 
@@ -1770,7 +1769,7 @@ pub(crate) async fn install_impl(
         task.await
             .map_err(|e| WaxError::InstallError(format!("cask task failed: {}", e)))??;
     }
-    hint_user_prefix_path_if_needed(install_mode, quiet);
+    hint_prefix_path_if_needed(install_mode, quiet);
     Ok(())
 }
 
@@ -1945,6 +1944,16 @@ pub async fn install_extracted_bottle(
 
     let formula_cellar = cellar.join(name).join(&cellar_version);
     crate::error::validate_version(&cellar_version)?;
+    // A failed relocation must not leave a keg that discovery adopts as installed.
+    step!("relocating...");
+    {
+        let _relocate = crate::ui::Stage::new("bottle.relocate");
+        let prefix = install_mode.prefix()?;
+        let prefix = prefix
+            .to_str()
+            .ok_or_else(|| WaxError::InstallError("Bottle prefix must be UTF-8".into()))?;
+        BottleDownloader::relocate_bottle(extract_dir, prefix)?;
+    }
     if formula_cellar.exists() {
         step!("cleaning old version...");
         tokio::fs::remove_dir_all(&formula_cellar)
@@ -1979,20 +1988,6 @@ pub async fn install_extracted_bottle(
     )?;
 
     drop(copy);
-    step!("relocating...");
-    {
-        let _relocate = crate::ui::Stage::new("bottle.relocate");
-        let prefix = install_mode.prefix()?;
-        let default_prefix = if cfg!(target_os = "macos") {
-            "/opt/homebrew"
-        } else {
-            "/home/linuxbrew/.linuxbrew"
-        };
-        BottleDownloader::relocate_bottle(
-            &formula_cellar,
-            prefix.to_str().unwrap_or(default_prefix),
-        )?;
-    }
 
     let link = crate::ui::Stage::new("bottle.link");
     if formula.keg_only == Some(true) {

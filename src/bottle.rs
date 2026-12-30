@@ -1031,17 +1031,60 @@ impl BottleDownloader {
     ) -> Result<()> {
         use std::process::Command;
 
-        // A prefix loader still overrides the interpreter even without markers.
-        let interpreter = format!("{}/lib/ld.so", prefix);
-        let set_interpreter = Path::new(&interpreter).exists();
-        if !has_marker && !set_interpreter {
+        let mut loader = Path::new(prefix).join("lib/ld.so");
+        if !has_marker && !loader.is_file() {
             return Ok(());
         }
 
-        let Some(patchelf) = which_patchelf() else {
-            debug!("patchelf not found, skipping ELF relocation for {:?}", path);
+        // Shared libraries also have RPATHs, but no program interpreter.
+        let interpreter = elf_interpreter(path);
+        if !has_marker && interpreter.is_none() {
             return Ok(());
-        };
+        }
+        let patchelf = which_patchelf().ok_or_else(|| {
+            WaxError::InstallError(format!(
+                "Cannot relocate {}. Install patchelf with your Linux package manager and retry.",
+                path.display()
+            ))
+        })?;
+        let mut patch = Command::new(&patchelf);
+        if interpreter.is_some_and(|current| loader.is_file() || current.contains("@@HOMEBREW_")) {
+            if !loader.is_file() {
+                loader = match std::env::consts::ARCH {
+                    "x86_64" => PathBuf::from("/lib64/ld-linux-x86-64.so.2"),
+                    "aarch64" => PathBuf::from("/lib/ld-linux-aarch64.so.1"),
+                    _ => loader,
+                };
+            }
+            if !loader.is_file() {
+                return Err(WaxError::InstallError(format!(
+                    "No glibc loader for {} (expected {} or {prefix}/lib/ld.so)",
+                    path.display(),
+                    loader.display()
+                )));
+            }
+            patch.arg("--set-interpreter").arg(loader);
+        }
+        let output = Command::new(&patchelf)
+            .arg("--print-rpath")
+            .arg(path)
+            .output()?;
+        if !output.status.success() {
+            return Err(WaxError::InstallError(format!(
+                "Cannot read RPATH for {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        let rpath = String::from_utf8_lossy(&output.stdout);
+        let relocated =
+            relocate_homebrew_placeholders(rpath.trim_end(), prefix, cellar, library, repository);
+        if relocated != rpath.trim_end() {
+            patch.arg("--set-rpath").arg(relocated);
+        }
+        if patch.get_args().len() == 0 {
+            return Ok(());
+        }
 
         #[cfg(unix)]
         let original_permissions = std::fs::metadata(path)?.permissions();
@@ -1053,59 +1096,19 @@ impl BottleDownloader {
             std::fs::set_permissions(path, perms)?;
         }
 
-        let path_str = match path.to_str() {
-            Some(path) => path,
-            None => {
-                debug!("Skipping ELF relocation: non-UTF-8 path {:?}", path);
-                #[cfg(unix)]
-                {
-                    std::fs::set_permissions(path, original_permissions)?;
-                }
-                return Ok(());
-            }
-        };
-
-        if set_interpreter {
-            let output = Command::new(&patchelf)
-                .args(["--set-interpreter", &interpreter, path_str])
-                .output();
-            if let Ok(out) = output {
-                if !out.status.success() {
-                    debug!(
-                        "patchelf set-interpreter failed: {:?}",
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                }
-            }
-        }
-
-        if has_marker {
-            if let Some(output) = Command::new(&patchelf)
-                .args(["--print-rpath", path_str])
-                .output()
-                .ok()
-                .filter(|out| out.status.success())
-            {
-                let rpath = String::from_utf8_lossy(&output.stdout);
-                let new_rpath = rpath
-                    .replace("@@HOMEBREW_PREFIX@@", prefix)
-                    .replace("@@HOMEBREW_CELLAR@@", cellar)
-                    .replace("@@HOMEBREW_LIBRARY@@", library)
-                    .replace("@@HOMEBREW_REPOSITORY@@", repository);
-                if new_rpath != rpath.as_ref() {
-                    let _ = Command::new(&patchelf)
-                        .args(["--set-rpath", new_rpath.trim(), path_str])
-                        .output();
-                    debug!("Relocated ELF rpath: {:?}", path);
-                }
-            }
-        }
-
+        let result = patch.arg(path).output();
         #[cfg(unix)]
         {
             std::fs::set_permissions(path, original_permissions)?;
         }
-
+        let output = result?;
+        if !output.status.success() {
+            return Err(WaxError::InstallError(format!(
+                "patchelf failed for {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
         Ok(())
     }
 
@@ -1329,6 +1332,9 @@ fn elf_missing_dependency(path: &Path) -> Option<String> {
     );
 
     for line in combined.lines() {
+        if line.contains("version `") && line.contains("' not found") {
+            return Some(line.trim().to_string());
+        }
         if let Some((name, _)) = line.split_once("=> not found") {
             return Some(name.trim().to_string());
         }
@@ -1964,6 +1970,42 @@ mod tests {
         universal.extend_from_slice(b"@@HOMEBREW_LIBRARY@@/lib");
         assert!(has_homebrew_marker(&universal));
         assert!(has_homebrew_marker(b"\x7fELF\0@@HOMEBREW_REPOSITORY@@"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_bottle_runs_without_a_prefix_loader() {
+        let Some(patchelf) = which_patchelf() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("true");
+        let source = dir.path().join("main.c");
+        std::fs::write(&source, "int main(void) { return 0; }").unwrap();
+        assert!(Command::new("cc")
+            .arg(source)
+            .args([
+                "-Wl,--dynamic-linker=@@HOMEBREW_PREFIX@@/lib/ld.so",
+                "-Wl,-rpath=@@HOMEBREW_PREFIX@@/lib:$ORIGIN",
+                "-o"
+            ])
+            .arg(&exe)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new(&exe).status().is_err());
+        let prefix = dir.path().to_str().unwrap();
+        BottleDownloader::relocate_bottle(dir.path(), prefix).unwrap();
+        assert!(Command::new(&exe).status().unwrap().success());
+        let rpath = Command::new(patchelf)
+            .arg("--print-rpath")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(rpath.stdout).unwrap().trim(),
+            format!("{prefix}/lib:$ORIGIN")
+        );
     }
 
     #[cfg(unix)]
