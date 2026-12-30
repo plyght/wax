@@ -29,6 +29,7 @@ pub async fn link(cache: &Cache, packages: &[String]) -> Result<()> {
                 style(name).magenta(),
                 links.len()
             );
+            super::install::setup_prefix_path(pkg.install_mode, false);
             continue;
         }
 

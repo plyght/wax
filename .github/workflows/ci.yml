@@ -39,6 +39,14 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      - name: Install Linux bottle relocation tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y patchelf musl-tools
+
+      - name: Test Linux release selection and Bash setup
+        if: runner.os == 'Linux'
+        run: bash tests/linux-installer.sh
+
       - name: Run tests
         run: cargo test --locked
 

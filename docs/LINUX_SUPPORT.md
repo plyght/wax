@@ -21,6 +21,20 @@ The system automatically detects the Homebrew installation location:
 - Linuxbrew: `/home/linuxbrew/.linuxbrew` (default)
 - Falls back to `/usr/local` or `brew --prefix` command
 
+### Bash setup without Homebrew
+
+The Linux installer prefers a static musl build of Wax that runs on both Alpine and glibc distributions. Older releases may have only a glibc build. Wax checks the downloaded binary before replacing your installation.
+
+For Bash, the installer adds the install directory, `~/.local/wax/bin`, and `~/.local/wax/sbin` to `~/.bashrc`. `wax install` and `wax link` also add missing package paths when `$SHELL` is Bash. Open a new terminal or run `source ~/.bashrc`. If you manage `.bashrc` through a symlink, Wax leaves it alone. For manual setup with the default directories, use:
+
+```bash
+export PATH="$HOME/.local/bin:$HOME/.local/wax/bin:$HOME/.local/wax/sbin:$PATH"
+```
+
+To relocate Linux bottles, install `patchelf` with your distribution's package manager. Wax selects the loader for the package's own libc. Most Homebrew bottles require glibc, even when Wax itself runs on musl. A glibc bottle needs a compatible runtime in the prefix or on the host. Some require a newer glibc than your distribution provides.
+
+If `command -v tree` finds the program but Bash reports “cannot execute: required file not found”, run `wax reinstall tree` with the updated Wax. `wax link tree` only recreates links.
+
 ## Cross-Platform Directories
 
 Uses the `directories` crate for platform-appropriate paths:
@@ -95,7 +109,7 @@ cargo check --target aarch64-unknown-linux-gnu
 ```
 
 ### Runtime Testing
-1. **Linux**: Install Homebrew/Linuxbrew first
+1. **Linux**: Install `patchelf` and configure your shell as above
 2. Test formula installation: `wax install wget`
 3. Verify error on cask attempt: `wax install --cask firefox` (should fail gracefully)
 4. Check platform detection: Look for correct bottle platform in logs
@@ -108,7 +122,6 @@ cargo check --target aarch64-unknown-linux-gnu
 - System dependencies may differ from macOS
 
 ### Both Platforms
-- Requires Homebrew/Linuxbrew installation
 - Unix-only (Windows not supported - symlinks are Unix-specific)
 
 ## Future Enhancements

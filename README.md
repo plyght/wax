@@ -60,6 +60,8 @@ curl -fsSL https://raw.githubusercontent.com/plyght/wax/master/install.sh | bash
 
 Installs to `~/.local/bin/wax`. Override the destination with `WAX_INSTALL_DIR=/usr/local/bin`.
 
+On Linux, the installer and binary self-updater prefer static musl builds and fall back to glibc for older releases. For Bash, the installer adds Wax and its user package directories to `~/.bashrc`. Open a new terminal or run `source ~/.bashrc`. See [Linux setup](docs/LINUX_SUPPORT.md#bash-setup-without-homebrew) for bottle requirements.
+
 **From a git clone** (builds with your Rust toolchain; no GitHub download):
 
 ```bash
@@ -95,7 +97,7 @@ To **force** a pre-built release while standing in a clone, set `$env:WAX_USE_RE
 GitHub Releases ship **Linux**, **macOS**, and **Windows** binaries (`wax-linux-*`, `wax-macos-*`, `wax-windows-x64.exe`, `wax-windows-arm64.exe`) with `.sha256` sidecars when published by CI.
 The installer requires checksum verification by default. Set `WAX_NO_VERIFY=1` (or `$env:WAX_NO_VERIFY = '1'` on Windows) only when you explicitly accept installing without a `.sha256` sidecar.
 
-**Homebrew tap** — coming soon.
+**Homebrew tap:** `brew install undivisible/tap/wax`
 
 **Cargo:**
 

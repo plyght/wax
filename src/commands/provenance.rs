@@ -228,10 +228,12 @@ pub(crate) fn move_without_overwrite(from: &Path, to: &Path) -> Result<()> {
                 libc::RENAME_EXCL,
             )
         };
+        // musl lacks the renameat2 wrapper. Keep the kernel's atomic no-replace check.
         // SAFETY: both C strings live through the call, as above.
         #[cfg(target_os = "linux")]
         let result = unsafe {
-            libc::renameat2(
+            libc::syscall(
+                libc::SYS_renameat2,
                 libc::AT_FDCWD,
                 from.as_ptr(),
                 libc::AT_FDCWD,

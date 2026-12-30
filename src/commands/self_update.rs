@@ -341,6 +341,12 @@ async fn update_from_releases(force: bool) -> Result<()> {
         }
     };
 
+    let musl_name = format!("{target_asset_name}-musl");
+    let target_asset_name = if os == "linux" && release.assets.iter().any(|a| a.name == musl_name) {
+        musl_name.as_str()
+    } else {
+        target_asset_name
+    };
     let asset = release
         .assets
         .iter()

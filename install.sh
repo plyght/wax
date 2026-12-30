@@ -19,6 +19,20 @@ warn()  { printf "${YELLOW}! %s${NC}\n" "$*" >&2; }
 die()   { printf "${RED}error: %s${NC}\n" "$*" >&2; exit 1; }
 
 path_hint() {
+  if [[ "$OSTYPE" == linux* && "${SHELL:-/bin/bash}" == */bash ]]; then
+    local rc="$HOME/.bashrc" dir line
+    for dir in "$HOME/.local/wax/sbin" "$HOME/.local/wax/bin" "$INSTALL_DIR"; do
+      dir=${dir//\'/\'\\\'\'}
+      line="case \":\$PATH:\" in *:'$dir':*) ;; *) export PATH='$dir':\"\$PATH\" ;; esac # wax"
+      if [[ -n "${SUDO_USER:-}" || -L "$rc" || ( -e "$rc" && ! -f "$rc" ) ]]; then
+        warn "Add this to ~/.bashrc: $line"
+      elif ! grep -Fqx -- "$line" "$rc" 2>/dev/null; then
+        printf '\n%s\n' "$line" >> "$rc" || warn "Add this to ~/.bashrc: $line"
+      fi
+    done
+    info 'Open a new Bash session or run: source ~/.bashrc'
+    return
+  fi
   if command -v wax &>/dev/null 2>&1; then
     return
   fi
@@ -44,7 +58,7 @@ install_from_repo() {
 }
 
 install_from_release() {
-  local OS ARCH os arch ASSET BASE_URL TMP TMP_SHA HAVE_SHA EXPECTED ACTUAL
+  local OS ARCH os arch ASSET BASE_URL HAVE_SHA EXPECTED ACTUAL
 
   OS="$(uname -s)"
   ARCH="$(uname -m)"
@@ -77,20 +91,14 @@ install_from_release() {
   TMP_SHA="$(mktemp)"
   trap 'rm -f "${TMP:-}" "${TMP_SHA:-}"' EXIT
 
-  if command -v curl &>/dev/null; then
-    curl -fsSL --progress-bar "${BASE_URL}/${ASSET}" -o "$TMP"
-    HAVE_SHA=0
-    if curl -fsSL "${BASE_URL}/${ASSET}.sha256" -o "$TMP_SHA" 2>/dev/null; then
-      HAVE_SHA=1
-    fi
-  elif command -v wget &>/dev/null; then
-    wget -q --show-progress "${BASE_URL}/${ASSET}" -O "$TMP"
-    HAVE_SHA=0
-    if wget -q "${BASE_URL}/${ASSET}.sha256" -O "$TMP_SHA" 2>/dev/null; then
-      HAVE_SHA=1
-    fi
+  if [[ "$os" == linux ]] && download "${BASE_URL}/${ASSET}-musl" "$TMP" 2>/dev/null; then
+    ASSET="${ASSET}-musl"
   else
-    die "curl or wget is required"
+    download "${BASE_URL}/${ASSET}" "$TMP"
+  fi
+  HAVE_SHA=0
+  if download "${BASE_URL}/${ASSET}.sha256" "$TMP_SHA" 2>/dev/null; then
+    HAVE_SHA=1
   fi
 
   if [ "$HAVE_SHA" -eq 1 ] && [ -s "$TMP_SHA" ]; then
@@ -114,12 +122,25 @@ install_from_release() {
   fi
 
   chmod +x "$TMP"
+  if [[ "$os" == linux ]]; then
+    "$TMP" --version >/dev/null || die "${ASSET} cannot run on this host; keeping the current installation."
+  fi
 
   mkdir -p "$INSTALL_DIR"
   mv "$TMP" "${INSTALL_DIR}/wax"
 
   ok "wax ${VERSION} installed to ${INSTALL_DIR}/wax"
   path_hint
+}
+
+download() {
+  if command -v curl &>/dev/null; then
+    curl -fsSL "$1" -o "$2"
+  elif command -v wget &>/dev/null; then
+    wget -q "$1" -O "$2"
+  else
+    die "curl or wget is required"
+  fi
 }
 
 # ---- repo vs release -------------------------------------------------------
