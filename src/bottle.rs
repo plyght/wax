@@ -1031,16 +1031,12 @@ impl BottleDownloader {
     ) -> Result<()> {
         use std::process::Command;
 
-        let mut loader = Path::new(prefix).join("lib/ld.so");
-        if !has_marker && !loader.is_file() {
+        if !has_marker {
             return Ok(());
         }
 
         // Shared libraries also have RPATHs, but no program interpreter.
         let interpreter = elf_interpreter(path);
-        if !has_marker && interpreter.is_none() {
-            return Ok(());
-        }
         let patchelf = which_patchelf().ok_or_else(|| {
             WaxError::InstallError(format!(
                 "Cannot relocate {}. Install patchelf with your Linux package manager and retry.",
@@ -1048,8 +1044,27 @@ impl BottleDownloader {
             ))
         })?;
         let mut patch = Command::new(&patchelf);
-        if interpreter.is_some_and(|current| loader.is_file() || current.contains("@@HOMEBREW_")) {
-            if !loader.is_file() {
+        if interpreter.is_some_and(|current| current.contains("@@HOMEBREW_")) {
+            // Wax itself can be static musl on a glibc host. The bottle's ABI,
+            // not Wax's build target, determines which loader can run it.
+            let needed = Command::new(&patchelf)
+                .arg("--print-needed")
+                .arg(path)
+                .output()?;
+            if !needed.status.success() {
+                return Err(WaxError::InstallError(format!(
+                    "Cannot inspect dependencies for {}: {}",
+                    path.display(),
+                    String::from_utf8_lossy(&needed.stderr)
+                )));
+            }
+            let musl = String::from_utf8_lossy(&needed.stdout)
+                .lines()
+                .any(|lib| lib == "libc.so" || lib.starts_with("libc.musl-"));
+            let mut loader = Path::new(prefix).join("lib/ld.so");
+            if musl {
+                loader = PathBuf::from(format!("/lib/ld-musl-{}.so.1", std::env::consts::ARCH));
+            } else if !loader.is_file() {
                 loader = match std::env::consts::ARCH {
                     "x86_64" => PathBuf::from("/lib64/ld-linux-x86-64.so.2"),
                     "aarch64" => PathBuf::from("/lib/ld-linux-aarch64.so.1"),
@@ -1058,9 +1073,8 @@ impl BottleDownloader {
             }
             if !loader.is_file() {
                 return Err(WaxError::InstallError(format!(
-                    "No glibc loader for {} (expected {} or {prefix}/lib/ld.so)",
-                    path.display(),
-                    loader.display()
+                    "{} requires the {} loader at {}. Install a compatible runtime or build from source.",
+                    path.display(), if musl { "musl" } else { "glibc" }, loader.display()
                 )));
             }
             patch.arg("--set-interpreter").arg(loader);
@@ -1274,7 +1288,8 @@ fn validate_runtime_dir(dir: &Path) -> Result<()> {
             )));
         }
 
-        if let Some(interpreter) = elf_interpreter(&path) {
+        let interpreter = elf_interpreter(&path);
+        if let Some(interpreter) = &interpreter {
             if interpreter.contains("@@HOMEBREW_") {
                 return Err(WaxError::InstallError(format!(
                     "Installed binary has unresolved runtime loader placeholder: {} -> {}",
@@ -1282,7 +1297,7 @@ fn validate_runtime_dir(dir: &Path) -> Result<()> {
                     interpreter
                 )));
             }
-            if interpreter.starts_with('/') && !Path::new(&interpreter).exists() {
+            if interpreter.starts_with('/') && !Path::new(interpreter).exists() {
                 return Err(WaxError::InstallError(format!(
                     "Installed binary has missing runtime loader: {} -> {}",
                     path.display(),
@@ -1291,7 +1306,7 @@ fn validate_runtime_dir(dir: &Path) -> Result<()> {
             }
         }
 
-        if let Some(missing_lib) = elf_missing_dependency(&path) {
+        if let Some(missing_lib) = elf_missing_dependency(&path, interpreter.as_deref()) {
             return Err(WaxError::InstallError(format!(
                 "Installed binary has unresolved shared library dependency: {} -> {}",
                 path.display(),
@@ -1319,11 +1334,22 @@ fn binary_has_homebrew_placeholders(path: &Path) -> bool {
     text.contains("@@HOMEBREW_PREFIX@@") || text.contains("@@HOMEBREW_CELLAR@@")
 }
 
-fn elf_missing_dependency(path: &Path) -> Option<String> {
-    let output = Command::new("ldd")
-        .arg(path.to_str().unwrap_or_default())
-        .output()
-        .ok()?;
+fn elf_missing_dependency(path: &Path, interpreter: Option<&str>) -> Option<String> {
+    // Alpine's ldd invokes musl directly, bypassing the gcompat loader shim.
+    let musl = format!("/lib/ld-musl-{}.so.1", std::env::consts::ARCH);
+    let mut check = if matches!(
+        interpreter,
+        Some("/lib/ld-linux-aarch64.so.1" | "/lib64/ld-linux-x86-64.so.2")
+    ) && Path::new("/lib/libgcompat.so.0").is_file()
+        && Path::new(&musl).is_file()
+    {
+        let mut command = Command::new(musl);
+        command.args(["--preload", "/lib/libgcompat.so.0", "--list"]);
+        command
+    } else {
+        Command::new("ldd")
+    };
+    let output = check.arg(path).output().ok()?;
 
     let combined = format!(
         "{}\n{}",
@@ -1332,7 +1358,10 @@ fn elf_missing_dependency(path: &Path) -> Option<String> {
     );
 
     for line in combined.lines() {
-        if line.contains("version `") && line.contains("' not found") {
+        if (line.contains("version `") && line.contains("' not found"))
+            || line.starts_with("Error loading shared library ")
+            || line.starts_with("Error relocating ")
+        {
             return Some(line.trim().to_string());
         }
         if let Some((name, _)) = line.split_once("=> not found") {
@@ -1978,34 +2007,42 @@ mod tests {
         let Some(patchelf) = which_patchelf() else {
             return;
         };
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("true");
-        let source = dir.path().join("main.c");
-        std::fs::write(&source, "int main(void) { return 0; }").unwrap();
-        assert!(Command::new("cc")
-            .arg(source)
-            .args([
-                "-Wl,--dynamic-linker=@@HOMEBREW_PREFIX@@/lib/ld.so",
-                "-Wl,-rpath=@@HOMEBREW_PREFIX@@/lib:$ORIGIN",
-                "-o"
-            ])
-            .arg(&exe)
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new(&exe).status().is_err());
-        let prefix = dir.path().to_str().unwrap();
-        BottleDownloader::relocate_bottle(dir.path(), prefix).unwrap();
-        assert!(Command::new(&exe).status().unwrap().success());
-        let rpath = Command::new(patchelf)
-            .arg("--print-rpath")
-            .arg(&exe)
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8(rpath.stdout).unwrap().trim(),
-            format!("{prefix}/lib:$ORIGIN")
-        );
+        for compiler in ["cc", "musl-gcc"] {
+            if compiler == "musl-gcc" && Command::new(compiler).arg("--version").output().is_err() {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("true");
+            let source = dir.path().join("main.c");
+            std::fs::write(&source, "int main(void) { return 0; }").unwrap();
+            assert!(Command::new(compiler)
+                .arg(source)
+                .args([
+                    "-Wl,--dynamic-linker=@@HOMEBREW_PREFIX@@/lib/ld.so",
+                    "-Wl,-rpath=@@HOMEBREW_PREFIX@@/lib:$ORIGIN",
+                    "-o"
+                ])
+                .arg(&exe)
+                .status()
+                .unwrap()
+                .success());
+            assert!(Command::new(&exe).status().is_err());
+            let prefix = dir.path().to_str().unwrap();
+            BottleDownloader::relocate_bottle(dir.path(), prefix).unwrap();
+            assert!(Command::new(&exe).status().unwrap().success());
+            if compiler == "musl-gcc" {
+                assert!(elf_interpreter(&exe).unwrap().contains("ld-musl-"));
+            }
+            let rpath = Command::new(&patchelf)
+                .arg("--print-rpath")
+                .arg(&exe)
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(rpath.stdout).unwrap().trim(),
+                format!("{prefix}/lib:$ORIGIN")
+            );
+        }
     }
 
     #[cfg(unix)]

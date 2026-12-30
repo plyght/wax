@@ -941,8 +941,8 @@ fn should_update_tap(already_updated: bool, added_during_install: bool) -> bool 
     !already_updated && !added_during_install
 }
 
-pub(super) fn hint_prefix_path_if_needed(install_mode: InstallMode, quiet: bool) {
-    if quiet || (install_mode != InstallMode::User && !cfg!(target_os = "linux")) {
+pub(super) fn setup_prefix_path(install_mode: InstallMode, quiet: bool) {
+    if install_mode != InstallMode::User && !cfg!(target_os = "linux") {
         return;
     }
     let Ok(prefix) = install_mode.prefix() else {
@@ -954,6 +954,44 @@ pub(super) fn hint_prefix_path_if_needed(install_mode: InstallMode, quiet: bool)
         .filter(|dir| dir.is_dir() && !std::env::split_paths(&path).any(|p| p == *dir))
         .collect();
     if missing.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("SHELL").is_some_and(|s| Path::new(&s).ends_with("bash"))
+        && std::env::var_os("SUDO_USER").is_none()
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let configure = || -> Result<()> {
+            let rc = dirs::home_dir()?.join(".bashrc");
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(rc)?;
+            if !file.metadata()?.is_file() {
+                return Err(WaxError::InstallError("Not a regular .bashrc".into()));
+            }
+            let existing = std::io::read_to_string(&file)?;
+            for dir in missing.iter().rev() {
+                let dir = dir.to_string_lossy().replace('\'', "'\\''");
+                let line = format!("case \":$PATH:\" in *:'{dir}':*) ;; *) export PATH='{dir}':\"$PATH\" ;; esac # wax");
+                if !existing.lines().any(|s| s == line) {
+                    writeln!(file, "\n{line}")?;
+                }
+            }
+            Ok(())
+        };
+        if configure().is_ok() {
+            if !quiet {
+                println!("Open a new Bash session or run: source ~/.bashrc");
+            }
+            return;
+        }
+    }
+    if quiet {
         return;
     }
     if let Ok(paths) = std::env::join_paths(missing) {
@@ -1296,7 +1334,9 @@ pub(crate) async fn install_impl(
         if !detected_casks.is_empty() {
             install_casks(cache, &detected_casks, dry_run, ask, quiet, false).await?;
         }
-        hint_prefix_path_if_needed(install_mode, quiet);
+        if !dry_run && !already_installed.is_empty() {
+            setup_prefix_path(install_mode, quiet);
+        }
         return Ok(());
     }
 
@@ -1769,7 +1809,7 @@ pub(crate) async fn install_impl(
         task.await
             .map_err(|e| WaxError::InstallError(format!("cask task failed: {}", e)))??;
     }
-    hint_prefix_path_if_needed(install_mode, quiet);
+    setup_prefix_path(install_mode, quiet);
     Ok(())
 }
 

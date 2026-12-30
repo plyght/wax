@@ -23,13 +23,15 @@ The system automatically detects the Homebrew installation location:
 
 ### Bash setup without Homebrew
 
-Install `patchelf` with your distribution's package manager (on Debian or Ubuntu, `sudo apt install patchelf`). Wax uses the prefix's `lib/ld.so` when available, otherwise the system glibc loader. Some bottles require a newer glibc than your distribution provides.
+The Linux installer prefers a static musl build of Wax that runs on both Alpine and glibc distributions. Older releases may have only a glibc build. Wax checks the downloaded binary before replacing your installation.
 
-For `wax install --user`, add this line to `~/.bashrc` and run it in your current shell:
+For Bash, the installer adds the install directory, `~/.local/wax/bin`, and `~/.local/wax/sbin` to `~/.bashrc`. `wax install` and `wax link` also add missing package paths when `$SHELL` is Bash. Open a new terminal or run `source ~/.bashrc`. If you manage `.bashrc` through a symlink, Wax leaves it alone. For manual setup with the default directories, use:
 
 ```bash
 export PATH="$HOME/.local/bin:$HOME/.local/wax/bin:$HOME/.local/wax/sbin:$PATH"
 ```
+
+To relocate Linux bottles, install `patchelf` with your distribution's package manager. Wax selects the loader for the package's own libc. Most Homebrew bottles require glibc, even when Wax itself runs on musl. A glibc bottle needs a compatible runtime in the prefix or on the host. Some require a newer glibc than your distribution provides.
 
 If `command -v tree` finds the program but Bash reports “cannot execute: required file not found”, run `wax reinstall tree` with the updated Wax. `wax link tree` only recreates links.
 
