@@ -7,8 +7,9 @@ use crate::cask::{
     detect_artifact_type, CaskInstaller, CaskState, InstalledCask, RollbackContext, StagingContext,
 };
 use crate::commands::version_install;
-use crate::deps::resolve_dependencies;
+use crate::deps::resolve_dependencies_indexed;
 use crate::error::{Result, WaxError};
+use crate::formula_index::{CaskIndex, FormulaIndex};
 use crate::formula_parser::{BuildSystem, FormulaParser};
 use crate::install::{create_symlinks, InstallMode, InstallState, InstalledPackage};
 use crate::signal::{check_cancelled, set_active_multi, CriticalSection};
@@ -1104,12 +1105,14 @@ pub(crate) async fn install_impl(
     let (mut formulae, all_casks) = cache.load_formulae_and_casks().await?;
     drop(catalog);
     let plan = crate::ui::Stage::new("install.plan");
+    let formula_index_for_migration = FormulaIndex::new(&formulae);
+    let cask_index_for_migration = CaskIndex::new(&all_casks);
     let migrated: Vec<String> = package_names
         .iter()
         .map(|name| {
             let target = taps::migrated_name(name, &tap_manager, |n| {
-                formulae.iter().any(|f| f.full_name == n)
-                    || all_casks.iter().any(|c| c.full_token == n)
+                formula_index_for_migration.contains_full_name(n)
+                    || cask_index_for_migration.contains_full_token(n)
             });
             match target {
                 Some(target) => {
@@ -1157,11 +1160,9 @@ pub(crate) async fn install_impl(
         })
         .collect();
 
-    // Pre-build lookup maps for O(1) formula resolution instead of O(n) linear scans
-    let by_name: std::collections::HashMap<&str, &crate::api::Formula> =
-        formulae.iter().map(|f| (f.name.as_str(), f)).collect();
-    let by_full_name: std::collections::HashMap<&str, &crate::api::Formula> =
-        formulae.iter().map(|f| (f.full_name.as_str(), f)).collect();
+    // Every short name and full name, in catalog order. find returns the last.
+    let formula_index = FormulaIndex::new(&formulae);
+    let cask_index = CaskIndex::new(&all_casks);
 
     let mut all_to_install = Vec::new();
     let mut all_to_install_set = HashSet::new();
@@ -1190,41 +1191,36 @@ pub(crate) async fn install_impl(
 
         if cfg!(target_os = "macos")
             && !package_name.contains('/')
-            && all_casks
-                .iter()
-                .any(|c| c.token == *package_name || c.full_token == *package_name)
+            && cask_index.contains(package_name)
         {
             detected_casks.push(package_name.clone());
             continue;
         }
 
         let formula = if package_name.contains('/') {
-            by_full_name
-                .get(package_name.as_str())
-                .or_else(|| by_name.get(package_name.as_str()))
+            formula_index
+                .find_full_name(package_name)
+                .or_else(|| formula_index.find_name(package_name))
                 .or_else(|| {
                     let parts: Vec<&str> = package_name.split('/').collect();
                     if parts.len() >= 3 {
                         let tap =
                             format!("{}/{}", parts[0], parts[1].trim_start_matches("homebrew-"));
-                        by_name
-                            .get(parts[parts.len() - 1])
-                            .filter(|f| formula_belongs_to_tap(f, &tap))
+                        formula_index
+                            .candidates(parts[parts.len() - 1])
+                            .find(|formula| formula_belongs_to_tap(formula, &tap))
                     } else {
                         None
                     }
                 })
-                .copied()
         } else {
-            by_name.get(package_name.as_str()).copied()
+            formula_index.find_name(package_name)
         };
 
         let formula = match formula {
             Some(f) => f,
             None => {
-                let cask_exists = all_casks
-                    .iter()
-                    .any(|c| &c.token == package_name || &c.full_token == package_name);
+                let cask_exists = cask_index.contains(package_name);
 
                 if cask_exists {
                     // Collect for batch install — all casks will be downloaded concurrently below
@@ -1277,7 +1273,7 @@ pub(crate) async fn install_impl(
             }
         };
 
-        match resolve_dependencies(formula, &formulae, &installed) {
+        match resolve_dependencies_indexed(formula, &formula_index, &installed) {
             Ok(deps) => {
                 user_direct_formula_names.insert(formula.name.clone());
                 for dep in deps {
@@ -1297,9 +1293,9 @@ pub(crate) async fn install_impl(
         for pkg in &already_installed {
             let short = pkg.rsplit('/').next().unwrap_or(pkg);
             let newer = installed_packages.get(short).and_then(|installed| {
-                by_full_name
-                    .get(pkg.as_str())
-                    .or_else(|| by_name.get(short))
+                formula_index
+                    .find_full_name(pkg)
+                    .or_else(|| formula_index.find_name(short))
                     .map(|f| f.full_version())
                     .filter(|latest| *latest != installed.version)
                     .map(|latest| (installed.version.clone(), latest))
@@ -1410,9 +1406,8 @@ pub(crate) async fn install_impl(
     let packages_to_install: Vec<_> = all_to_install
         .iter()
         .map(|name| {
-            by_name
-                .get(name.as_str())
-                .copied()
+            formula_index
+                .find_name(name)
                 .ok_or_else(|| WaxError::FormulaNotFound(name.clone()))
         })
         .collect::<Result<_>>()?;
@@ -1698,7 +1693,9 @@ pub(crate) async fn install_impl(
                 };
                 match install_extracted_bottle(
                     &name,
-                    by_name[name.as_str()],
+                    formula_index
+                        .find_name(&name)
+                        .ok_or_else(|| WaxError::FormulaNotFound(name.clone()))?,
                     &version,
                     &extract_dir,
                     bottle_sha,
@@ -2141,14 +2138,12 @@ async fn install_casks(
     let mut already_installed = Vec::new();
     let mut missing_casks = Vec::new();
 
+    let cask_index = CaskIndex::new(&casks);
     for cask_name in cask_names {
         if installed_casks.contains_key(cask_name) && !force_reinstall {
             already_installed.push(cask_name.clone());
         } else if cfg!(target_os = "macos") {
-            if casks
-                .iter()
-                .any(|c| &c.token == cask_name || &c.full_token == cask_name)
-            {
+            if cask_index.contains(cask_name) {
                 to_install.push(cask_name.clone());
             } else {
                 missing_casks.push(cask_name.clone());
@@ -2198,11 +2193,7 @@ async fn install_casks(
         }
     }
 
-    let needs_ruby = to_install.iter().any(|name| {
-        casks
-            .iter()
-            .any(|c| (c.token == *name || c.full_token == *name) && c.rb_path.is_some())
-    });
+    let needs_ruby = to_install.iter().any(|name| cask_index.has_ruby(name));
     if needs_ruby && crate::ruby_eval::find_ruby().is_none() {
         let _ = multi.println(format!(
             "{} installing ruby to evaluate tap casks",

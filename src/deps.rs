@@ -1,5 +1,6 @@
 use crate::api::Formula;
 use crate::error::{Result, WaxError};
+use crate::formula_index::FormulaIndex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use tracing::{debug, instrument};
 
@@ -23,8 +24,8 @@ impl DependencyGraph {
     pub fn topological_sort(&self) -> Result<Vec<String>> {
         debug!("Performing topological sort on dependency graph");
 
-        let mut in_degree: HashMap<&str, usize> = HashMap::new();
-        let mut adj_list: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut in_degree: HashMap<&str, usize> = HashMap::with_capacity(self.nodes.len());
+        let mut adj_list: HashMap<&str, Vec<&str>> = HashMap::with_capacity(self.nodes.len());
 
         for (node, deps) in &self.nodes {
             in_degree.entry(node.as_str()).or_insert(0);
@@ -83,17 +84,21 @@ impl Default for DependencyGraph {
     }
 }
 
-#[instrument(skip(formulae))]
+#[cfg(test)]
 pub fn resolve_dependencies(
     formula: &Formula,
     formulae: &[Formula],
     installed: &HashSet<String>,
 ) -> Result<Vec<String>> {
-    debug!("Resolving dependencies for {}", formula.name);
+    resolve_dependencies_indexed(formula, &FormulaIndex::new(formulae), installed)
+}
 
-    let by_name: HashMap<&str, &Formula> = formulae.iter().map(|f| (f.name.as_str(), f)).collect();
-    let by_full_name: HashMap<&str, &Formula> =
-        formulae.iter().map(|f| (f.full_name.as_str(), f)).collect();
+pub fn resolve_dependencies_indexed(
+    formula: &Formula,
+    index: &FormulaIndex<'_>,
+    installed: &HashSet<String>,
+) -> Result<Vec<String>> {
+    debug!("Resolving dependencies for {}", formula.name);
 
     let mut graph = DependencyGraph::new();
     let mut visited = HashSet::new();
@@ -107,9 +112,8 @@ pub fn resolve_dependencies(
         }
         visited.insert(name.clone());
 
-        let f = by_name
-            .get(name.as_str())
-            .copied()
+        let f = index
+            .find_name(&name)
             .ok_or_else(|| WaxError::FormulaNotFound(name.clone()))?;
 
         let deps: Vec<String> = f
@@ -117,8 +121,8 @@ pub fn resolve_dependencies(
             .iter()
             .flatten()
             .map(|dep| {
-                by_full_name
-                    .get(dep.as_str())
+                index
+                    .find_full_name(dep.as_str())
                     .map_or_else(|| dep.clone(), |f| f.name.clone())
             })
             .collect();
@@ -167,6 +171,22 @@ mod tests {
         ];
         let order = resolve_dependencies(&formulae[0], &formulae, &HashSet::new()).unwrap();
         assert_eq!(order, vec!["sqld", "turso"]);
+    }
+
+    #[test]
+    fn resolves_through_the_last_short_name() {
+        let formulae = vec![
+            formula("app", &["shared"]),
+            formula("tap-a/one/shared", &[]),
+            formula("tap-b/two/shared", &[]),
+        ];
+        let order = resolve_dependencies(&formulae[0], &formulae, &HashSet::new()).unwrap();
+        assert_eq!(order, vec!["shared", "app"]);
+        let index = FormulaIndex::new(&formulae);
+        assert_eq!(
+            index.find_name("shared").unwrap().full_name,
+            "tap-b/two/shared"
+        );
     }
 
     #[test]

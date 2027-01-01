@@ -4,6 +4,7 @@ use crate::cache::Cache;
 use crate::commands::install;
 use crate::commands::self_update::{self_update, Channel};
 use crate::error::{Result, WaxError};
+use crate::formula_index::{CaskIndex, FormulaIndex};
 use crate::install::{is_writable, InstallMode, InstallState};
 use crate::signal::{
     check_cancelled, clear_active_multi, clear_current_op, set_active_multi, set_current_op,
@@ -175,12 +176,13 @@ async fn refresh_taps(
         let mut selected = HashSet::new();
         let mut formulae = HashSet::new();
         let mut casks = HashSet::new();
+        let core_index = FormulaIndex::new(core);
         for name in packages {
             if let Some((tap, _)) = name.rsplit_once('/') {
                 selected.insert(tap.to_owned());
             } else if is_cask(name) {
                 casks.insert(name.as_str());
-            } else if !core.iter().any(|f| f.name == *name) {
+            } else if !core_index.contains_name(name) {
                 formulae.insert(name.as_str());
             }
         }
@@ -194,8 +196,11 @@ async fn refresh_taps(
             }
         }
         if !casks.is_empty() {
-            for c in cache.load_all_casks().await? {
-                if casks.remove(c.token.as_str()) {
+            let loaded = cache.load_all_casks().await?;
+            let cask_index = CaskIndex::new(&loaded);
+            for token in casks.iter().copied().collect::<Vec<_>>() {
+                if let Some(c) = cask_index.find(token) {
+                    casks.remove(token);
                     if let Some((tap, _)) = c.full_token.rsplit_once('/') {
                         selected.insert(tap.to_owned());
                     }
@@ -500,15 +505,14 @@ async fn upgrade_outdated(
 
     // --- Phase 0: pre-download all formula bottles concurrently ---
     let platform = detect_platform();
-    let formula_by_name: HashMap<&str, &crate::api::Formula> =
-        formulae.iter().map(|f| (f.name.as_str(), f)).collect();
+    let formula_by_name = FormulaIndex::new(&formulae);
 
     let upgrade_formulae: HashMap<String, Arc<crate::api::Formula>> = formula_packages
         .iter()
         .filter_map(|p| {
             formula_by_name
-                .get(p.name.as_str())
-                .map(|f| (p.name.clone(), Arc::new((*f).clone())))
+                .find_name(&p.name)
+                .map(|f| (p.name.clone(), Arc::new(f.clone())))
         })
         .collect();
 
@@ -1026,13 +1030,12 @@ async fn upgrade_resolved_formula(
     }
 
     let formulae;
-    let formula = if let Some(formula) = core.iter().find(|f| f.name == formula_name) {
+    let formula = if let Some(formula) = FormulaIndex::new(core).find_name(formula_name) {
         formula
     } else {
         formulae = cache.load_all_formulae().await?;
-        formulae
-            .iter()
-            .find(|f| f.name == formula_name || f.full_name == formula_name)
+        FormulaIndex::new(&formulae)
+            .find(formula_name)
             .ok_or_else(|| WaxError::FormulaNotFound(formula_name.to_string()))?
     };
 
@@ -1097,9 +1100,8 @@ async fn upgrade_cask_single(cache: &Cache, cask_name: &str, dry_run: bool) -> R
         .ok_or_else(|| WaxError::NotInstalled(cask_name.to_string()))?;
 
     let casks = cache.load_all_casks().await?;
-    let cask_summary = casks
-        .iter()
-        .find(|c| c.token == cask_name || c.full_token == cask_name)
+    let cask_summary = CaskIndex::new(&casks)
+        .find(cask_name)
         .ok_or_else(|| WaxError::CaskNotFound(cask_name.to_string()))?;
 
     let lookup = if cask_summary.full_token.contains('/') {
@@ -1305,12 +1307,8 @@ pub async fn get_outdated_packages_scoped(
     };
 
     let (formulae, casks) = cache.load_formulae_and_casks().await?;
-    let formula_index: HashMap<_, _> = formulae.iter().map(|f| (f.name.as_str(), f)).collect();
-    let cask_index: HashMap<_, _> = casks
-        .iter()
-        .map(|c| (c.token.as_str(), c))
-        .chain(casks.iter().map(|c| (c.full_token.as_str(), c)))
-        .collect();
+    let formula_index = FormulaIndex::new(&formulae);
+    let cask_index = CaskIndex::new(&casks);
 
     let mut outdated = Vec::new();
 
@@ -1322,7 +1320,7 @@ pub async fn get_outdated_packages_scoped(
         if installed.pinned {
             continue;
         }
-        if let Some(formula) = formula_index.get(name.as_str()) {
+        if let Some(formula) = formula_index.find_name(name) {
             let latest = formula.full_version();
             let version_outdated = !is_same_or_newer(&installed.version, &latest);
 
@@ -1367,7 +1365,7 @@ pub async fn get_outdated_packages_scoped(
     }
 
     for (name, installed) in &installed_casks {
-        if let Some(cask) = cask_index.get(name.as_str()) {
+        if let Some(cask) = cask_index.find(name) {
             if is_same_or_newer(&installed.version, &cask.version) {
                 continue;
             }

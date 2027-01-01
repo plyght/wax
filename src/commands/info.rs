@@ -2,6 +2,7 @@ use crate::api::{Cask, Formula};
 use crate::cache::Cache;
 use crate::cask::CaskState;
 use crate::error::{Result, WaxError};
+use crate::formula_index::{CaskIndex, FormulaIndex};
 use crate::install::InstallState;
 
 use console::style;
@@ -30,9 +31,7 @@ pub async fn info(cache: &Cache, name: &str, cask: bool) -> Result<()> {
     let catalog = crate::ui::Stage::new("info.catalog");
     let mut formulae = cache.query_formulae().await?;
     let installed = InstallState::new()?.load().await?;
-    let core = formulae
-        .iter()
-        .find(|f| f.name == name || f.full_name == name);
+    let core = FormulaIndex::new(&formulae).find(name);
     // Installed formulae may have reverse dependencies in a tap.
     if core.is_none_or(|f| installed.contains_key(&f.name) || installed.contains_key(&f.full_name))
     {
@@ -40,14 +39,9 @@ pub async fn info(cache: &Cache, name: &str, cask: bool) -> Result<()> {
     }
     drop(catalog);
     let _lookup = crate::ui::Stage::new("info.lookup_and_output");
-    let Some(formula) = formulae
-        .iter()
-        .find(|f| f.name == name || f.full_name == name)
-    else {
+    let Some(formula) = FormulaIndex::new(&formulae).find(name) else {
         let casks = cache.load_all_casks().await?;
-        let cask_exists = casks
-            .iter()
-            .any(|c| c.token == name || c.full_token == name);
+        let cask_exists = CaskIndex::new(&casks).contains(name);
 
         if cask_exists {
             return info_cask(cache, name, &casks).await;
@@ -194,9 +188,8 @@ fn format_cask_installed_suffix(installed_version: Option<&String>, cask_version
 
 #[instrument(skip(cache, casks))]
 async fn info_cask(cache: &Cache, name: &str, casks: &[Cask]) -> Result<()> {
-    let cask_summary = casks
-        .iter()
-        .find(|c| c.token == name || c.full_token == name)
+    let cask_summary = CaskIndex::new(casks)
+        .find(name)
         .ok_or_else(|| WaxError::CaskNotFound(name.to_string()))?;
 
     let cask = cache.fetch_cask_details_from_index(casks, name).await?;
