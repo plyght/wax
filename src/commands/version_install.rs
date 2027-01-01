@@ -2,6 +2,7 @@ use crate::bottle::{detect_platform, BottleDownloader};
 use crate::cache::Cache;
 use crate::commands::install::install_extracted_bottle;
 use crate::error::{Result, WaxError};
+use crate::formula_index::FormulaIndex;
 use crate::install::{InstallMode, InstallState};
 use crate::signal::check_cancelled;
 use crate::ui::{PROGRESS_BAR_CHARS, PROGRESS_BAR_TEMPLATE};
@@ -187,9 +188,8 @@ pub async fn version_install(
     cache.ensure_fresh().await?;
 
     let formulae = cache.load_all_formulae().await?;
-    let formula = formulae
-        .iter()
-        .find(|f| f.name == formula_name || f.full_name == formula_name)
+    let formula = FormulaIndex::new(&formulae)
+        .find(formula_name)
         .ok_or_else(|| WaxError::FormulaNotFound(formula_name.to_string()))?;
 
     let install_mode = match InstallMode::from_flags(user, global)? {

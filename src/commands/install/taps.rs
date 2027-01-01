@@ -1,4 +1,5 @@
 use crate::api::Formula;
+use crate::formula_index::FormulaIndex;
 use crate::tap::TapManager;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -18,10 +19,7 @@ pub(super) fn missing_dependency_taps(
     roots: &[String],
     tap_manager: &TapManager,
 ) -> BTreeSet<String> {
-    let by_name: HashMap<&str, &Formula> = formulae
-        .iter()
-        .flat_map(|f| [(f.full_name.as_str(), f), (f.name.as_str(), f)])
-        .collect();
+    let by_name = FormulaIndex::new(formulae);
     let tapped: HashSet<&str> = tap_manager
         .list_taps()
         .into_iter()
@@ -34,7 +32,7 @@ pub(super) fn missing_dependency_taps(
         if !seen.insert(name) {
             continue;
         }
-        let Some(formula) = by_name.get(name) else {
+        let Some(formula) = by_name.find(name) else {
             if let Some((tap, _)) = split_qualified(name) {
                 if !tapped.contains(tap.as_str()) && tap != "homebrew/core" {
                     missing.insert(tap);

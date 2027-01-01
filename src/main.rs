@@ -13,6 +13,7 @@ mod deps;
 mod digest;
 mod discovery;
 mod error;
+mod formula_index;
 mod formula_parser;
 mod http_client;
 mod install;

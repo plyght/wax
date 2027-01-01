@@ -2,6 +2,7 @@ use crate::adopt::{self, AdoptOptions, PackageKind};
 use crate::cache::Cache;
 use crate::cask::CaskState;
 use crate::error::{Result, WaxError};
+use crate::formula_index::CaskIndex;
 use crate::install::{remove_symlinks, InstallState};
 use crate::lockfile::Lockfile;
 use crate::signal::{clear_current_op, set_current_op};
@@ -458,13 +459,7 @@ async fn uninstall_cask(
         .ok_or_else(|| WaxError::NotInstalled(cask_name.to_string()))?;
 
     let details = match cache.load_all_casks().await {
-        Ok(casks)
-            if !casks
-                .iter()
-                .any(|c| c.token == cask_name || c.full_token == cask_name) =>
-        {
-            None
-        }
+        Ok(casks) if !CaskIndex::new(&casks).contains(cask_name) => None,
         Ok(casks) => cache
             .fetch_cask_details_from_index(&casks, cask_name)
             .await

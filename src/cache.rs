@@ -1,5 +1,6 @@
 use crate::api::{Cask, CaskDetails, FetchResult, Formula, CASK_API_URL, FORMULA_API_URL};
 use crate::error::{Result, WaxError};
+use crate::formula_index::CaskIndex;
 use crate::tap::{Tap, TapManager};
 use crate::tap_index::{TapIndex, TapIndexStore};
 use crate::ui::dirs;
@@ -729,10 +730,7 @@ impl Cache {
         cask_name: &str,
     ) -> Result<CaskDetails> {
         crate::error::validate_package_name(cask_name)?;
-        if let Some(summary) = casks
-            .iter()
-            .find(|c| c.token == cask_name || c.full_token == cask_name)
-        {
+        if let Some(summary) = CaskIndex::new(casks).find(cask_name) {
             if let Some(ref rb_path) = summary.rb_path {
                 info!("Loading cask details from tap: {}", rb_path.display());
                 return Self::fetch_cask_details_from_rb_path(rb_path).await;

@@ -2,6 +2,7 @@ use crate::adopt::{self, AdoptOptions};
 use crate::bottle::{detect_platform, BottleDownloader};
 use crate::cache::Cache;
 use crate::error::{Result, WaxError};
+use crate::formula_index::FormulaIndex;
 use crate::install::{create_symlinks, InstallMode, InstallState, InstalledPackage};
 use crate::lockfile::Lockfile;
 use crate::signal::{check_cancelled, CriticalSection};
@@ -255,11 +256,11 @@ fn build_sync_entries(
     formulae: &[crate::api::Formula],
     current_platform: &str,
 ) -> Result<Vec<SyncEntry>> {
+    let formula_index = FormulaIndex::new(formulae);
     let mut entries = Vec::new();
     for (name, lock_pkg) in packages_to_install {
-        let formula = formulae
-            .iter()
-            .find(|f| f.name == name)
+        let formula = formula_index
+            .find_name(&name)
             .ok_or_else(|| WaxError::FormulaNotFound(name.clone()))?;
 
         if formula.versions.stable != lock_pkg.version {

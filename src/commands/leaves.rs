@@ -1,8 +1,9 @@
 use crate::adopt;
 use crate::cache::Cache;
 use crate::error::Result;
+use crate::formula_index::FormulaIndex;
 use console::style;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub async fn leaves(cache: &Cache) -> Result<()> {
     let installed = adopt::sync_formulae().await?;
@@ -16,11 +17,11 @@ pub async fn leaves(cache: &Cache) -> Result<()> {
 
     // Collect all packages that are depended on by other installed packages
     let formulae = cache.load_all_formulae().await?;
-    let formula_index: HashMap<_, _> = formulae.iter().map(|f| (f.name.as_str(), f)).collect();
+    let formula_index = FormulaIndex::new(&formulae);
     let mut depended_on: HashSet<&str> = HashSet::new();
 
     for name in &installed_names {
-        if let Some(formula) = formula_index.get(name.as_str()) {
+        if let Some(formula) = formula_index.find_name(name) {
             if let Some(deps) = &formula.dependencies {
                 for dep in deps {
                     depended_on.insert(dep.as_str());
